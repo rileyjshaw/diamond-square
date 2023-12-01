@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::File;
 use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_DETAIL_LEVEL: u8 = 20;
 const MAX_TILES_PER_SIDE: u64 = 1 << MAX_DETAIL_LEVEL;
@@ -367,8 +367,12 @@ fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool) {
 
     (seed, px, detail.min(MAX_DETAIL_LEVEL), p0, pn, c0, cn, gaps)
 }
+
 fn main() {
     let mut rng = SmallRng::from_entropy();
+
+    // Halloween, also when I got my appendix removed.
+    let oct_31_2023: SystemTime = UNIX_EPOCH + Duration::from_secs(1698710400);
 
     let matches = Command::new("Diamond-square image generator")
         .version("1.0")
@@ -467,9 +471,9 @@ fn main() {
                 .unwrap_or_else(|| {
                     // Use the current system time as a seed if None.
                     SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
+                        .duration_since(oct_31_2023)
                         .expect("Time went backwards.")
-                        .as_secs()
+                        .as_millis() as u64
                 });
 
             let p0_string = matches

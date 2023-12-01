@@ -10,6 +10,10 @@ use std::fs::File;
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_DETAIL_LEVEL: u8 = 20;
+const MAX_TILES_PER_SIDE: u64 = 1 << MAX_DETAIL_LEVEL;
+const MAX_TILES_PER_GRID: u64 = MAX_TILES_PER_SIDE * MAX_TILES_PER_SIDE;
+
 fn get_random_color(rng: &mut SmallRng) -> Lab<D65, f64> {
     // Generate random values for L, a, and b
     // Assuming L ranges from 0 to 100, a and b from -128 to 127
@@ -75,15 +79,18 @@ fn divide(
     size: u32,
     max_position_offset_px: f64,
     max_color_offset_factor: f64,
+    depth: u8,
 ) {
     if size < 2 {
         return;
     }
 
+    let seed_offset = depth as u64 * MAX_TILES_PER_GRID;
+
     let half = size / 2;
 
     let n_square_iterations_xy = tiles_per_side / size;
-    let results: Vec<_> = (0..n_square_iterations_xy)
+    (0..n_square_iterations_xy)
         .into_par_iter()
         .flat_map(|y_idx| {
             let y = half + y_idx * size;
@@ -91,8 +98,9 @@ fn divide(
                 .into_par_iter()
                 .map(|x_idx| {
                     let x = half + x_idx * size;
-                    let mut local_rng =
-                        SmallRng::seed_from_u64(seed + (x + y * tiles_per_side) as u64);
+                    let mut local_rng = SmallRng::seed_from_u64(
+                        seed + seed_offset + x_idx as u64 + y_idx as u64 * MAX_TILES_PER_SIDE,
+                    );
 
                     let vertex = square(
                         vertex_positions,
@@ -111,14 +119,14 @@ fn divide(
                 })
                 .collect::<Vec<_>>()
         })
-        .collect::<Vec<_>>();
-
-    for (x, y, vertex) in results {
-        vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
-    }
+        .collect::<Vec<_>>()
+        .into_iter()
+        .for_each(|(x, y, vertex)| {
+            vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
+        });
 
     let n_diamond_iterations_y = tiles_per_side / half;
-    let results: Vec<_> = (0..=n_diamond_iterations_y)
+    (0..=n_diamond_iterations_y)
         .into_par_iter()
         .flat_map(|y_idx| {
             let y = y_idx * half;
@@ -128,8 +136,9 @@ fn divide(
                 .into_par_iter()
                 .map(|x_idx| {
                     let x = x_start + x_idx * size;
-                    let mut local_rng =
-                        SmallRng::seed_from_u64(seed + (x + y * tiles_per_side) as u64);
+                    let mut local_rng = SmallRng::seed_from_u64(
+                        seed + seed_offset + x_idx as u64 + y_idx as u64 * MAX_TILES_PER_SIDE,
+                    );
 
                     let vertex = diamond(
                         vertex_positions,
@@ -148,11 +157,11 @@ fn divide(
                 })
                 .collect::<Vec<_>>()
         })
-        .collect::<Vec<_>>();
-
-    for (x, y, vertex) in results {
-        vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
-    }
+        .collect::<Vec<_>>()
+        .into_iter()
+        .for_each(|(x, y, vertex)| {
+            vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
+        });
 
     divide(
         vertex_positions,
@@ -165,6 +174,7 @@ fn divide(
         half,
         max_position_offset_px * subsequent_position_offset_factor,
         max_color_offset_factor * subsequent_color_offset_factor,
+        depth + 1,
     );
 }
 
@@ -355,7 +365,7 @@ fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool) {
         .expect("Invalid subsequent color offset format");
     let gaps = parts[7].parse::<u8>().expect("Invalid gaps format") > 0;
 
-    (seed, px, detail, p0, pn, c0, cn, gaps)
+    (seed, px, detail.min(MAX_DETAIL_LEVEL), p0, pn, c0, cn, gaps)
 }
 fn main() {
     let mut rng = SmallRng::from_entropy();
@@ -436,7 +446,10 @@ fn main() {
     }
     let (px, detail, gaps) = static_values.unwrap_or_else(|| {
         let px = *matches.get_one::<u32>("pixels per side").unwrap();
-        let detail = *matches.get_one::<u8>("detail level").unwrap();
+        let detail = *matches
+            .get_one::<u8>("detail level")
+            .unwrap()
+            .min(&MAX_DETAIL_LEVEL);
         let gaps = matches.get_flag("show gaps");
         (px, detail, gaps)
     });
@@ -590,6 +603,7 @@ fn draw(
         tiles_per_side,
         initial_position_offset_px * subsequent_position_offset_factor,
         initial_color_offset_factor,
+        0,
     );
 
     println!(

@@ -3,6 +3,7 @@ use cairo::{Context, Format, ImageSurface};
 use palette::{white_point::D65, IntoColor, Lab, Srgb};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use std::boxed::Box;
 use std::f64::consts::PI;
 use std::fs::File;
@@ -13,25 +14,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 // Configurable parameters.
 //
 // Defines output resolution.
-const PX_PER_SIDE: u32 = 4000;
+const PX_PER_SIDE: u32 = 8000;
 // Lower = faster.
 // Higher = more detail.
-const DETAIL: u8 = 11;
+const DETAIL: u8 = 14;
 // Lower = more square.
 // Higher = more twisted.
-const INITIAL_POSITION_OFFSET_PERCENT: f64 = 0.15;
+const INITIAL_POSITION_OFFSET_PERCENT: f64 = 0.8;
 // Lower = less chaotic; "2d", like a gradient or watercolor spill.
 // Higher = more chaotic; "3d", like a landscape.
-const POSITION_OFFSET_REDUCTION_FACTOR: f64 = 0.65;
+const POSITION_OFFSET_REDUCTION_FACTOR: f64 = 0.4;
 // Lower = image colors primarily defined by the four random corner colors.
 // Higher = more extreme color variation and distinct colors in the center.
-const INITIAL_COLOR_OFFSET_PERCENT: f64 = 1.0;
+const INITIAL_COLOR_OFFSET_PERCENT: f64 = 0.5;
 // Lower = more uniform colors across neighboring tiles.
 // Higher = more color variation even at the small scale.
-const COLOR_OFFSET_REDUCTION_FACTOR: f64 = 0.85;
+const COLOR_OFFSET_REDUCTION_FACTOR: f64 = 0.64;
 // true = lighter, dreamier, closer to the source material.
 // false = darker, more vibrant, more saturated.
-const DRAW_OUTLINES: bool = true;
+const DRAW_OUTLINES: bool = false;
 
 // Derived.
 const TILES_PER_SIDE: u32 = 1 << DETAIL; // Must be a power of 2.
@@ -90,7 +91,7 @@ fn introduce_entropy(
 
 fn divide(
     vertex_positions: &mut [[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
-    rng: &mut SmallRng,
+    seed: u64,
     size: u32,
     max_position_offset_px: f64,
     max_color_offset_percent: f64,
@@ -100,36 +101,76 @@ fn divide(
     }
 
     let half = size / 2;
-    for y in (half..TILES_PER_SIDE).step_by(size as usize) {
-        for x in (half..TILES_PER_SIDE).step_by(size as usize) {
-            square(
-                vertex_positions,
-                rng,
-                x as i32,
-                y as i32,
-                half as i32,
-                max_position_offset_px,
-                max_color_offset_percent,
-            );
-        }
+
+    let n_square_iterations_xy = TILES_PER_SIDE / size;
+    let results: Vec<_> = (0..n_square_iterations_xy)
+        .into_par_iter()
+        .flat_map(|y_idx| {
+            let y = half + y_idx * size;
+            (0..n_square_iterations_xy)
+                .into_par_iter()
+                .map(|x_idx| {
+                    let x = half + x_idx * size;
+                    let mut local_rng =
+                        SmallRng::seed_from_u64(seed + (x + y * TILES_PER_SIDE) as u64);
+
+                    let vertex = square(
+                        vertex_positions,
+                        &mut local_rng,
+                        x as i32,
+                        y as i32,
+                        half as i32,
+                        max_position_offset_px,
+                        max_color_offset_percent,
+                    );
+
+                    (x as usize, y as usize, vertex)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    for (x, y, vertex) in results {
+        vertex_positions[x][y] = vertex;
     }
-    for y in (0..=TILES_PER_SIDE).step_by(half as usize) {
-        for x in ((y + half) % size..=TILES_PER_SIDE).step_by(size as usize) {
-            diamond(
-                vertex_positions,
-                rng,
-                x as i32,
-                y as i32,
-                half as i32,
-                max_position_offset_px,
-                max_color_offset_percent,
-            );
-        }
+
+    let n_diamond_iterations_y = TILES_PER_SIDE / half;
+    let results: Vec<_> = (0..=n_diamond_iterations_y)
+        .into_par_iter()
+        .flat_map(|y_idx| {
+            let y = y_idx * half;
+            let x_start = (y + half) % size;
+            let n_diamond_iterations_x = (TILES_PER_SIDE - x_start) / size;
+            (0..=n_diamond_iterations_x)
+                .into_par_iter()
+                .map(|x_idx| {
+                    let x = x_start + x_idx * size;
+                    let mut local_rng =
+                        SmallRng::seed_from_u64(seed + (x + y * TILES_PER_SIDE) as u64);
+
+                    let vertex = diamond(
+                        vertex_positions,
+                        &mut local_rng,
+                        x as i32,
+                        y as i32,
+                        half as i32,
+                        max_position_offset_px,
+                        max_color_offset_percent,
+                    );
+
+                    (x as usize, y as usize, vertex)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+
+    for (x, y, vertex) in results {
+        vertex_positions[x][y] = vertex;
     }
 
     divide(
         vertex_positions,
-        rng,
+        seed,
         half,
         max_position_offset_px * POSITION_OFFSET_REDUCTION_FACTOR,
         max_color_offset_percent * COLOR_OFFSET_REDUCTION_FACTOR,
@@ -137,14 +178,14 @@ fn divide(
 }
 
 fn square(
-    vertex_positions: &mut [[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
+    vertex_positions: &[[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
     rng: &mut SmallRng,
     x: i32,
     y: i32,
     size: i32,
     max_position_offset_px: f64,
     max_color_offset_percent: f64,
-) {
+) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x - size, y - size), // Upper left.
         (x + size, y - size), // Upper right.
@@ -182,7 +223,7 @@ fn square(
         average_color_components[2],
     );
 
-    vertex_positions[x as usize][y as usize] = introduce_entropy(
+    introduce_entropy(
         rng,
         (
             average_position[0],
@@ -192,18 +233,18 @@ fn square(
         max_position_offset_px,
         None,
         max_color_offset_percent,
-    );
+    )
 }
 
 fn diamond(
-    vertex_positions: &mut [[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
+    vertex_positions: &[[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
     rng: &mut SmallRng,
     x: i32,
     y: i32,
     size: i32,
     max_position_offset_px: f64,
     max_color_offset_percent: f64,
-) {
+) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x, y - size), // Top.
         (x + size, y), // Right.
@@ -241,7 +282,7 @@ fn diamond(
         average_color_components[2],
     );
 
-    vertex_positions[x as usize][y as usize] = introduce_entropy(
+    introduce_entropy(
         rng,
         (
             average_position[0],
@@ -251,7 +292,7 @@ fn diamond(
         max_position_offset_px,
         None,
         max_color_offset_percent,
-    );
+    )
 }
 
 fn main() {
@@ -335,7 +376,7 @@ fn main() {
     // Calculate the rest of the vertex positions using the diamond-square algorithm.
     divide(
         &mut vertex_positions,
-        &mut rng,
+        seed,
         TILES_PER_SIDE,
         INITIAL_POSITION_OFFSET_PX * POSITION_OFFSET_REDUCTION_FACTOR,
         INITIAL_COLOR_OFFSET_PERCENT,

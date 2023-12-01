@@ -1,44 +1,14 @@
 // Inspiration: https://www.youtube.com/watch?v=uuroYYLYA-w
 use cairo::{Context, Format, ImageSurface};
+use clap::{value_parser, Arg, Command};
 use palette::{white_point::D65, IntoColor, Lab, Srgb};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
-use std::boxed::Box;
 use std::f64::consts::PI;
 use std::fs::File;
-use std::process::Command;
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-// Configurable parameters.
-//
-// Defines output resolution.
-const PX_PER_SIDE: u32 = 8000;
-// Lower = faster.
-// Higher = more detail.
-const DETAIL: u8 = 14;
-// Lower = more square.
-// Higher = more twisted.
-const INITIAL_POSITION_OFFSET_PERCENT: f64 = 0.8;
-// Lower = less chaotic; "2d", like a gradient or watercolor spill.
-// Higher = more chaotic; "3d", like a landscape.
-const POSITION_OFFSET_REDUCTION_FACTOR: f64 = 0.4;
-// Lower = image colors primarily defined by the four random corner colors.
-// Higher = more extreme color variation and distinct colors in the center.
-const INITIAL_COLOR_OFFSET_PERCENT: f64 = 0.5;
-// Lower = more uniform colors across neighboring tiles.
-// Higher = more color variation even at the small scale.
-const COLOR_OFFSET_REDUCTION_FACTOR: f64 = 0.64;
-// true = lighter, dreamier, closer to the source material.
-// false = darker, more vibrant, more saturated.
-const DRAW_OUTLINES: bool = false;
-
-// Derived.
-const TILES_PER_SIDE: u32 = 1 << DETAIL; // Must be a power of 2.
-const VERTICES_PER_SIDE: u32 = TILES_PER_SIDE + 1;
-const PX_PER_STEP: f64 = PX_PER_SIDE as f64 / TILES_PER_SIDE as f64;
-const INITIAL_POSITION_OFFSET_PX: f64 = PX_PER_SIDE as f64 * INITIAL_POSITION_OFFSET_PERCENT;
 
 fn get_random_color(rng: &mut SmallRng) -> Lab<D65, f64> {
     // Generate random values for L, a, and b
@@ -58,13 +28,18 @@ fn add_vectors(a: &[f64], b: &[f64]) -> Vec<f64> {
     a.iter().zip(b.iter()).map(|(&x, &y)| x + y).collect()
 }
 
+fn round(x: f64, n: u32) -> f64 {
+    let power_of_10 = 10.0_f64.powi(n as i32);
+    (x * power_of_10).round() / power_of_10
+}
+
 // Add a random position and color offset to a vertex.
 fn introduce_entropy(
     rng: &mut SmallRng,
     vertex: (f64, f64, Option<Lab<D65, f64>>),
     max_position_offset_px: f64,
     position_offset_angle_range: Option<std::ops::Range<f64>>,
-    max_color_offset_percent: f64,
+    max_color_offset_factor: f64,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     // The position offset is generated as polar coordinates. This removes the
     // square grid bias of random euclidean coordinates.
@@ -75,9 +50,9 @@ fn introduce_entropy(
     let y_offset = magnitude * angle.sin();
 
     // The color offset is generated as a percentage of the vertex’s color.
-    let l_offset = rng.gen_range(-max_color_offset_percent..=max_color_offset_percent) * 100.0;
-    let a_offset = rng.gen_range(-max_color_offset_percent..=max_color_offset_percent) * 127.0;
-    let b_offset = rng.gen_range(-max_color_offset_percent..=max_color_offset_percent) * 127.0;
+    let l_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 100.0;
+    let a_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 127.0;
+    let b_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 127.0;
 
     // Compute the new values.
     let x = vertex.0 + x_offset;
@@ -90,11 +65,16 @@ fn introduce_entropy(
 }
 
 fn divide(
-    vertex_positions: &mut [[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
+    vertex_positions: &mut Vec<(f64, f64, Option<Lab<D65, f64>>)>,
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    px_per_step: f64,
+    subsequent_position_offset_factor: f64,
+    subsequent_color_offset_factor: f64,
     seed: u64,
     size: u32,
     max_position_offset_px: f64,
-    max_color_offset_percent: f64,
+    max_color_offset_factor: f64,
 ) {
     if size < 2 {
         return;
@@ -102,7 +82,7 @@ fn divide(
 
     let half = size / 2;
 
-    let n_square_iterations_xy = TILES_PER_SIDE / size;
+    let n_square_iterations_xy = tiles_per_side / size;
     let results: Vec<_> = (0..n_square_iterations_xy)
         .into_par_iter()
         .flat_map(|y_idx| {
@@ -112,79 +92,93 @@ fn divide(
                 .map(|x_idx| {
                     let x = half + x_idx * size;
                     let mut local_rng =
-                        SmallRng::seed_from_u64(seed + (x + y * TILES_PER_SIDE) as u64);
+                        SmallRng::seed_from_u64(seed + (x + y * tiles_per_side) as u64);
 
                     let vertex = square(
                         vertex_positions,
                         &mut local_rng,
+                        tiles_per_side,
+                        vertices_per_side,
+                        px_per_step,
                         x as i32,
                         y as i32,
                         half as i32,
                         max_position_offset_px,
-                        max_color_offset_percent,
+                        max_color_offset_factor,
                     );
 
-                    (x as usize, y as usize, vertex)
+                    (x, y, vertex)
                 })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
 
     for (x, y, vertex) in results {
-        vertex_positions[x][y] = vertex;
+        vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
     }
 
-    let n_diamond_iterations_y = TILES_PER_SIDE / half;
+    let n_diamond_iterations_y = tiles_per_side / half;
     let results: Vec<_> = (0..=n_diamond_iterations_y)
         .into_par_iter()
         .flat_map(|y_idx| {
             let y = y_idx * half;
             let x_start = (y + half) % size;
-            let n_diamond_iterations_x = (TILES_PER_SIDE - x_start) / size;
+            let n_diamond_iterations_x = (tiles_per_side - x_start) / size;
             (0..=n_diamond_iterations_x)
                 .into_par_iter()
                 .map(|x_idx| {
                     let x = x_start + x_idx * size;
                     let mut local_rng =
-                        SmallRng::seed_from_u64(seed + (x + y * TILES_PER_SIDE) as u64);
+                        SmallRng::seed_from_u64(seed + (x + y * tiles_per_side) as u64);
 
                     let vertex = diamond(
                         vertex_positions,
                         &mut local_rng,
+                        tiles_per_side,
+                        vertices_per_side,
+                        px_per_step,
                         x as i32,
                         y as i32,
                         half as i32,
                         max_position_offset_px,
-                        max_color_offset_percent,
+                        max_color_offset_factor,
                     );
 
-                    (x as usize, y as usize, vertex)
+                    (x, y, vertex)
                 })
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
 
     for (x, y, vertex) in results {
-        vertex_positions[x][y] = vertex;
+        vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
     }
 
     divide(
         vertex_positions,
+        tiles_per_side,
+        vertices_per_side,
+        px_per_step,
+        subsequent_position_offset_factor,
+        subsequent_color_offset_factor,
         seed,
         half,
-        max_position_offset_px * POSITION_OFFSET_REDUCTION_FACTOR,
-        max_color_offset_percent * COLOR_OFFSET_REDUCTION_FACTOR,
+        max_position_offset_px * subsequent_position_offset_factor,
+        max_color_offset_factor * subsequent_color_offset_factor,
     );
 }
 
 fn square(
-    vertex_positions: &[[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
+    vertex_positions: &Vec<(f64, f64, Option<Lab<D65, f64>>)>,
     rng: &mut SmallRng,
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    px_per_step: f64,
     x: i32,
     y: i32,
     size: i32,
     max_position_offset_px: f64,
-    max_color_offset_percent: f64,
+    max_color_offset_factor: f64,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x - size, y - size), // Upper left.
@@ -193,10 +187,10 @@ fn square(
         (x - size, y + size), // Lower left.
     ];
     let neighbors = neighbor_locations.iter().map(|&(nx, ny)| {
-        if nx < 0 || nx > TILES_PER_SIDE as i32 || ny < 0 || ny > TILES_PER_SIDE as i32 {
-            (nx as f64 * PX_PER_STEP, ny as f64 * PX_PER_STEP, None)
+        if nx < 0 || nx > tiles_per_side as i32 || ny < 0 || ny > tiles_per_side as i32 {
+            (nx as f64 * px_per_step, ny as f64 * px_per_step, None)
         } else {
-            vertex_positions[nx as usize][ny as usize]
+            vertex_positions[get_vertex_index(nx as u32, ny as u32, vertices_per_side)]
         }
     });
 
@@ -232,18 +226,21 @@ fn square(
         ),
         max_position_offset_px,
         None,
-        max_color_offset_percent,
+        max_color_offset_factor,
     )
 }
 
 fn diamond(
-    vertex_positions: &[[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
+    vertex_positions: &Vec<(f64, f64, Option<Lab<D65, f64>>)>,
     rng: &mut SmallRng,
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    px_per_step: f64,
     x: i32,
     y: i32,
     size: i32,
     max_position_offset_px: f64,
-    max_color_offset_percent: f64,
+    max_color_offset_factor: f64,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x, y - size), // Top.
@@ -252,10 +249,10 @@ fn diamond(
         (x - size, y), // Left.
     ];
     let neighbors = neighbor_locations.iter().map(|&(nx, ny)| {
-        if nx < 0 || nx > TILES_PER_SIDE as i32 || ny < 0 || ny > TILES_PER_SIDE as i32 {
-            (nx as f64 * PX_PER_STEP, ny as f64 * PX_PER_STEP, None)
+        if nx < 0 || nx > tiles_per_side as i32 || ny < 0 || ny > tiles_per_side as i32 {
+            (nx as f64 * px_per_step, ny as f64 * px_per_step, None)
         } else {
-            vertex_positions[nx as usize][ny as usize]
+            vertex_positions[get_vertex_index(nx as u32, ny as u32, vertices_per_side)]
         }
     });
 
@@ -291,39 +288,208 @@ fn diamond(
         ),
         max_position_offset_px,
         None,
-        max_color_offset_percent,
+        max_color_offset_factor,
     )
 }
 
+fn parse_range_or_single_value(input: &str) -> Result<Either<f64, (f64, f64)>, String> {
+    // Check if the input is a range (formatted as "[x, y]")
+    if input.starts_with('[') && input.ends_with(']') {
+        // Remove brackets and split by comma
+        let parts: Vec<&str> = input[1..input.len() - 1].split(',').collect();
+        if parts.len() != 2 {
+            return Err("Range must have two values".to_string());
+        }
+
+        // Parse the numbers.
+        let start = parts[0]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Invalid start value in range".to_string())?;
+        let end = parts[1]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| "Invalid end value in range".to_string())?;
+
+        Ok(Either::Right((start, end)))
+    } else {
+        // Try to parse as a single f64 value.
+        let value = input
+            .parse::<f64>()
+            .map_err(|_| "Invalid single value".to_string())?;
+        Ok(Either::Left(value))
+    }
+}
+
+// Helper enum to handle two types of return values.
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
 fn main() {
+    let mut rng = SmallRng::from_entropy();
+
+    let matches = Command::new("Diamond-square image generator")
+        .version("1.0")
+        .author("Riley J. Shaw <i@rileyjshaw.com>")
+        .about("Makes fractals.")
+        .arg(Arg::new("pixels per side")
+            .short('p')
+            .long("px")
+            .help("Output resolution in pixels")
+            .default_value("4000")
+            .value_parser(value_parser!(u32).range(100..)))
+        .arg(Arg::new("detail level")
+            .short('d')
+            .long("detail")
+            .help("Level of detail, calculated as 2^x subdivisions")
+            .default_value("11")
+            .value_parser(value_parser!(u8)))
+        .arg(Arg::new("initial position offset factor")
+            .short('w')
+            .long("initial-position-offset")
+            .alias("p0")
+            .help("A percentage or range:\n\tLow:  square canvas.\n\tHigh: twisted fabric.\n")
+            .default_value("[0.3,0.9]")
+            .value_parser(value_parser!(String)))
+        .arg(Arg::new("subsequent position offset factor")
+            .short('x')
+            .long("subsequent-position-offset")
+            .alias("pn")
+            .help("A percentage or range:\n\tLow: flat, “2d”, gradient.\n\tHigh: chaotic, “3d”, landscape.\n")
+            .default_value("[0.35,0.8]")
+            .value_parser(value_parser!(String)))
+        .arg(Arg::new("initial color offset factor")
+            .short('y')
+            .long("initial-color-offset")
+            .aliases(&["c0", "initial-colour-offset"])
+            .help("A percentage or range.\n\tLow: colors defined by the corners.\n\tHigh: distinct inner colors.\n")
+            .default_value("[0.3,1.0]")
+            .value_parser(value_parser!(String)))
+        .arg(Arg::new("subsequent color offset factor")
+            .short('z')
+            .long("subsequent-color-offset")
+            .aliases(&["cn", "subsequent-colour-offset"])
+            .help("A percentage or range:\n\tLow: unbroken stretches of uniform color.\n\tHigh: more color variation.\n")
+            .default_value("[0.25,0.8]")
+            .value_parser(value_parser!(String)))
+        .arg(Arg::new("show gaps")
+            .short('g')
+            .long("gaps")
+            .help("Show gaps between tiles.\n\tWith gaps: light, dreamy.\n\tWithout gaps: dark, vibrant.")
+            .action(clap::ArgAction::SetTrue))
+        .arg(Arg::new("seed")
+            .short('s')
+            .long("seed")
+            .help("Static seed for the RNG.")
+            .value_parser(value_parser!(u64)))
+        .arg(Arg::new("loop")
+            .short('l')
+            .long("loop")
+            .help("Generate multiple images. Specify the number of iterations, or 0 to loop indefinitely.")
+            .value_parser(value_parser!(u32)))
+        .get_matches();
+
+    let px_per_side = *matches.get_one::<u32>("pixels per side").unwrap();
+    let detail_level = *matches.get_one::<u8>("detail level").unwrap();
+    let initial_position_offset_factor_string = matches
+        .get_one::<String>("initial position offset factor")
+        .unwrap();
+    let subsequent_position_offset_factor_string = matches
+        .get_one::<String>("subsequent position offset factor")
+        .unwrap();
+    let initial_color_offset_factor_string = matches
+        .get_one::<String>("initial color offset factor")
+        .unwrap();
+    let subsequent_color_offset_factor_string = matches
+        .get_one::<String>("subsequent color offset factor")
+        .unwrap();
+    let should_show_gaps = matches.get_flag("show gaps");
+
+    let n_iterations = matches.get_one::<u32>("loop").map_or_else(
+        || 1,                                                            // Default if --loop is unset
+        |&loop_value| if loop_value > 0 { loop_value } else { 1 << 31 }, // Transform "0" to 2^31
+    );
+
+    for _ in 0..n_iterations {
+        let initial_position_offset_factor =
+            match parse_range_or_single_value(&initial_position_offset_factor_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+        let subsequent_position_offset_factor =
+            match parse_range_or_single_value(&subsequent_position_offset_factor_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+        let initial_color_offset_factor =
+            match parse_range_or_single_value(&initial_color_offset_factor_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+        let subsequent_color_offset_factor =
+            match parse_range_or_single_value(&subsequent_color_offset_factor_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+        let seed = matches
+            .get_one::<u64>("seed")
+            .map(|&val| val) // Map the reference to its value
+            .unwrap_or_else(|| {
+                // Use the current system time as a seed if None.
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .expect("Time went backwards.")
+                    .as_secs()
+            });
+
+        draw(
+            px_per_side,
+            detail_level,
+            initial_position_offset_factor,
+            subsequent_position_offset_factor,
+            initial_color_offset_factor,
+            subsequent_color_offset_factor,
+            should_show_gaps,
+            seed,
+        );
+    }
+}
+
+fn get_vertex_index(x: u32, y: u32, vertices_per_side: u32) -> usize {
+    (x + y * vertices_per_side) as usize
+}
+
+fn draw(
+    px_per_side: u32,
+    detail_level: u8,
+    initial_position_offset_factor: f64,
+    subsequent_position_offset_factor: f64,
+    initial_color_offset_factor: f64,
+    subsequent_color_offset_factor: f64,
+    should_show_gaps: bool,
+    seed: u64,
+) {
     // Start the timer.
     let program_timer = Instant::now();
     let mut section_timer = Instant::now();
 
-    // Use the current system time as a seed.
-    let now = SystemTime::now();
-    let since_the_epoch = now
-        .duration_since(UNIX_EPOCH)
-        .expect("Time went backwards.");
-    let seed = since_the_epoch.as_secs();
-
     let mut rng = SmallRng::seed_from_u64(seed);
 
-    // Create a 2d array of position tuples. This is a bit involved, because
-    // arrays are created on the stack by default. Box moves it to the heap,
-    // but it’s still *initialized* on the stack then moved over. So anything
-    // over ~1022x1022 elements will cause a segfault when initialized. Vecs go
-    // on the heap, so we make one of those then convert it to a boxed slice.
-    let default_vertex_position_row =
-        [(0.0, 0.0, Some(Lab::new(0.0, 0.0, 0.0))); VERTICES_PER_SIDE as usize];
-    let vertex_positions: Vec<[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]> =
-        vec![default_vertex_position_row; VERTICES_PER_SIDE as usize];
-    // Shadow the vector; we don’t need it after converting it to an array.
-    let mut vertex_positions: Box<
-        [[(f64, f64, Option<Lab<D65, f64>>); VERTICES_PER_SIDE as usize]],
-    > = vertex_positions.into_boxed_slice();
+    // Derived constants:
+    let tiles_per_side: u32 = 1 << detail_level; // Must be a power of 2.
+    let vertices_per_side: u32 = tiles_per_side + 1;
+    let px_per_step: f64 = px_per_side as f64 / tiles_per_side as f64;
+    let initial_position_offset_px: f64 = px_per_side as f64 * initial_position_offset_factor;
 
-    let surface = ImageSurface::create(Format::ARgb32, PX_PER_SIDE as i32, PX_PER_SIDE as i32)
+    let mut vertex_positions: Vec<(f64, f64, Option<Lab<D65, f64>>)> =
+        vec![(0.0, 0.0, None); (vertices_per_side as u64 * vertices_per_side as u64) as usize];
+
+    let surface = ImageSurface::create(Format::ARgb32, px_per_side as i32, px_per_side as i32)
         .expect("Failed to create a surface");
 
     // Create a context for the surface.
@@ -334,7 +500,7 @@ fn main() {
     cr.paint().expect("Failed to paint the background");
 
     println!(
-        "Initialization complete ({:.2} sec)",
+        "Initialization complete (Δ {:.2} sec)",
         section_timer.elapsed().as_secs_f64()
     );
     section_timer = Instant::now();
@@ -344,31 +510,32 @@ fn main() {
     let c2 = get_random_color(&mut rng);
     let c3 = get_random_color(&mut rng);
     let c4 = get_random_color(&mut rng);
-    vertex_positions[0][0] = introduce_entropy(
+    vertex_positions[get_vertex_index(0, 0, vertices_per_side)] = introduce_entropy(
         &mut rng,
         (0.0, 0.0, Some(c1)),
-        INITIAL_POSITION_OFFSET_PX,
+        initial_position_offset_px,
         Some(PI / 2.0..PI),
         0.0,
     );
-    vertex_positions[TILES_PER_SIDE as usize][0] = introduce_entropy(
+    vertex_positions[get_vertex_index(tiles_per_side, 0, vertices_per_side)] = introduce_entropy(
         &mut rng,
-        (PX_PER_SIDE as f64, 0.0, Some(c2)),
-        INITIAL_POSITION_OFFSET_PX,
+        (px_per_side as f64, 0.0, Some(c2)),
+        initial_position_offset_px,
         Some(0.0..PI / 2.0),
         0.0,
     );
-    vertex_positions[TILES_PER_SIDE as usize][TILES_PER_SIDE as usize] = introduce_entropy(
+    vertex_positions[get_vertex_index(tiles_per_side, tiles_per_side, vertices_per_side)] =
+        introduce_entropy(
+            &mut rng,
+            (px_per_side as f64, px_per_side as f64, Some(c3)),
+            initial_position_offset_px,
+            Some(3.0 * PI / 2.0..2.0 * PI),
+            0.0,
+        );
+    vertex_positions[get_vertex_index(0, tiles_per_side, vertices_per_side)] = introduce_entropy(
         &mut rng,
-        (PX_PER_SIDE as f64, PX_PER_SIDE as f64, Some(c3)),
-        INITIAL_POSITION_OFFSET_PX,
-        Some(3.0 * PI / 2.0..2.0 * PI),
-        0.0,
-    );
-    vertex_positions[0][TILES_PER_SIDE as usize] = introduce_entropy(
-        &mut rng,
-        (0.0, PX_PER_SIDE as f64, Some(c4)),
-        INITIAL_POSITION_OFFSET_PX,
+        (0.0, px_per_side as f64, Some(c4)),
+        initial_position_offset_px,
         Some(PI..3.0 * PI / 2.0),
         0.0,
     );
@@ -376,25 +543,30 @@ fn main() {
     // Calculate the rest of the vertex positions using the diamond-square algorithm.
     divide(
         &mut vertex_positions,
+        tiles_per_side,
+        vertices_per_side,
+        px_per_step,
+        subsequent_position_offset_factor,
+        subsequent_color_offset_factor,
         seed,
-        TILES_PER_SIDE,
-        INITIAL_POSITION_OFFSET_PX * POSITION_OFFSET_REDUCTION_FACTOR,
-        INITIAL_COLOR_OFFSET_PERCENT,
+        tiles_per_side,
+        initial_position_offset_px * subsequent_position_offset_factor,
+        initial_color_offset_factor,
     );
 
     println!(
-        "Position calculation complete ({:.2} sec)",
+        "Position calculation complete (Δ {:.2} sec)",
         section_timer.elapsed().as_secs_f64()
     );
     section_timer = Instant::now();
 
-    for y in 0..TILES_PER_SIDE {
-        for x in 0..TILES_PER_SIDE {
+    for y in 0..tiles_per_side {
+        for x in 0..tiles_per_side {
             // The polygon’s position and color are defined by 4 enclosing vertices.
-            let p1 = vertex_positions[x as usize][y as usize];
-            let p2 = vertex_positions[(x + 1) as usize][y as usize];
-            let p3 = vertex_positions[(x + 1) as usize][(y + 1) as usize];
-            let p4 = vertex_positions[x as usize][(y + 1) as usize];
+            let p1 = vertex_positions[get_vertex_index(x, y, vertices_per_side)];
+            let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
+            let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
+            let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
 
             // Just take the color of the first vertex.
             let lab_64_color: Lab<D65, f64> = p1.2.unwrap();
@@ -417,32 +589,33 @@ fn main() {
             cr.line_to(p4.0, p4.1);
             cr.close_path(); // Close the path to create the last line.
 
-            // By just filling the polygons without a stroke, subtle light traces appear
-            // around the edges of each polygon. It actually looks pretty good.
-            if DRAW_OUTLINES {
+            // By just filling the polygons without a stroke, subtle light
+            // traces appear around the edges of each polygon. It looks pretty
+            // good.
+            if should_show_gaps {
+                cr.fill().expect("Failed to fill");
+            } else {
                 cr.fill_preserve().expect("Failed to fill");
                 cr.stroke().expect("Failed to stroke");
-            } else {
-                cr.fill().expect("Failed to fill");
             }
         }
     }
 
     println!(
-        "Drawing complete ({:.2} sec)",
+        "Drawing complete (Δ {:.2} sec)",
         section_timer.elapsed().as_secs_f64()
     );
 
-    // Save the surface to an image file with the seed in the filename.
+    // Save the surface with the seed and config values in the filename.
     let settings_string = format!(
         "{}_{}_{}_{}_{}_{}_{}",
-        PX_PER_SIDE,
-        DETAIL,
-        INITIAL_POSITION_OFFSET_PERCENT,
-        POSITION_OFFSET_REDUCTION_FACTOR,
-        INITIAL_COLOR_OFFSET_PERCENT,
-        COLOR_OFFSET_REDUCTION_FACTOR,
-        DRAW_OUTLINES as u8,
+        px_per_side,
+        detail_level,
+        initial_position_offset_factor,
+        subsequent_position_offset_factor,
+        initial_color_offset_factor,
+        subsequent_color_offset_factor,
+        should_show_gaps as u8,
     );
     let filename = format!("output_{}_{}.png", seed, settings_string);
     let mut file = File::create(&filename).expect("Failed to create file");
@@ -453,13 +626,12 @@ fn main() {
 
     // Print a completion message.
     println!(
-        "Image saved to {}; completed in {:.2} seconds.",
-        filename,
+        "Image generation complete (Σ {:.2} sec).\n",
         program_timer.elapsed().as_secs_f64()
     );
 
     // Open the image in Preview.
-    if let Err(e) = Command::new("open").arg(filename).status() {
+    if let Err(e) = std::process::Command::new("open").arg(filename).status() {
         eprintln!("Failed to open the file: {}", e);
     }
 }

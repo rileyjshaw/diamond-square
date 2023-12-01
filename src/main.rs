@@ -326,6 +326,37 @@ enum Either<L, R> {
     Left(L),
     Right(R),
 }
+
+fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool) {
+    // Clean up useless parts of the filename if present.
+    let arg = arg.strip_prefix("output_").unwrap_or(arg);
+    let arg = arg.strip_suffix(".png").unwrap_or(arg);
+
+    let parts: Vec<&str> = arg.split('_').collect();
+    if parts.len() != 8 {
+        panic!("Incorrect format for 'recreate' argument");
+    }
+
+    // Parse the parts. Add error handling for robustness.
+    let seed = parts[0].parse::<u64>().expect("Invalid seed format");
+    let px = parts[1].parse::<u32>().expect("Invalid px format");
+    let detail = parts[2].parse::<u8>().expect("Invalid detail format");
+    let p0 = parts[3]
+        .parse::<f64>()
+        .expect("Invalid initial position offset format");
+    let pn = parts[4]
+        .parse::<f64>()
+        .expect("Invalid subsequent position offset format");
+    let c0 = parts[5]
+        .parse::<f64>()
+        .expect("Invalid initial color offset format");
+    let cn = parts[6]
+        .parse::<f64>()
+        .expect("Invalid subsequent color offset format");
+    let gaps = parts[7].parse::<u8>().expect("Invalid gaps format") > 0;
+
+    (seed, px, detail, p0, pn, c0, cn, gaps)
+}
 fn main() {
     let mut rng = SmallRng::from_entropy();
 
@@ -337,27 +368,27 @@ fn main() {
             .short('p')
             .long("px")
             .help("Output resolution in pixels")
-            .default_value("4000")
+            .default_value("1000")
             .value_parser(value_parser!(u32).range(100..)))
         .arg(Arg::new("detail level")
             .short('d')
             .long("detail")
             .help("Level of detail, calculated as 2^x subdivisions")
-            .default_value("11")
+            .default_value("10")
             .value_parser(value_parser!(u8)))
         .arg(Arg::new("initial position offset factor")
             .short('w')
             .long("initial-position-offset")
             .alias("p0")
             .help("A percentage or range:\n\tLow:  square canvas.\n\tHigh: twisted fabric.\n")
-            .default_value("[0.3,0.9]")
+            .default_value("[0.3,0.8]")
             .value_parser(value_parser!(String)))
         .arg(Arg::new("subsequent position offset factor")
             .short('x')
             .long("subsequent-position-offset")
             .alias("pn")
             .help("A percentage or range:\n\tLow: flat, “2d”, gradient.\n\tHigh: chaotic, “3d”, landscape.\n")
-            .default_value("[0.35,0.8]")
+            .default_value("[0.35,0.7]")
             .value_parser(value_parser!(String)))
         .arg(Arg::new("initial color offset factor")
             .short('y')
@@ -388,23 +419,27 @@ fn main() {
             .long("loop")
             .help("Generate multiple images. Specify the number of iterations, or 0 to loop indefinitely.")
             .value_parser(value_parser!(u32)))
+        .arg(Arg::new("recreate")
+            .short('r')
+            .long("recreate")
+            .help("Recreate an image using a previously generated filename.")
+            .value_parser(value_parser!(String))
+            .exclusive(true))
         .get_matches();
 
-    let px_per_side = *matches.get_one::<u32>("pixels per side").unwrap();
-    let detail_level = *matches.get_one::<u8>("detail level").unwrap();
-    let initial_position_offset_factor_string = matches
-        .get_one::<String>("initial position offset factor")
-        .unwrap();
-    let subsequent_position_offset_factor_string = matches
-        .get_one::<String>("subsequent position offset factor")
-        .unwrap();
-    let initial_color_offset_factor_string = matches
-        .get_one::<String>("initial color offset factor")
-        .unwrap();
-    let subsequent_color_offset_factor_string = matches
-        .get_one::<String>("subsequent color offset factor")
-        .unwrap();
-    let should_show_gaps = matches.get_flag("show gaps");
+    let mut static_values = None;
+    let mut dynamic_values = None;
+    if let Some(recreate_arg) = matches.get_one::<String>("recreate") {
+        let (seed, px, detail, p0, pn, c0, cn, gaps) = parse_recreate_arg(recreate_arg);
+        static_values = Some((px, detail, gaps));
+        dynamic_values = Some((seed, p0, pn, c0, cn));
+    }
+    let (px, detail, gaps) = static_values.unwrap_or_else(|| {
+        let px = *matches.get_one::<u32>("pixels per side").unwrap();
+        let detail = *matches.get_one::<u8>("detail level").unwrap();
+        let gaps = matches.get_flag("show gaps");
+        (px, detail, gaps)
+    });
 
     let n_iterations = matches.get_one::<u32>("loop").map_or_else(
         || 1,                                                            // Default if --loop is unset
@@ -412,51 +447,54 @@ fn main() {
     );
 
     for _ in 0..n_iterations {
-        let initial_position_offset_factor =
-            match parse_range_or_single_value(&initial_position_offset_factor_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-        let subsequent_position_offset_factor =
-            match parse_range_or_single_value(&subsequent_position_offset_factor_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-        let initial_color_offset_factor =
-            match parse_range_or_single_value(&initial_color_offset_factor_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-        let subsequent_color_offset_factor =
-            match parse_range_or_single_value(&subsequent_color_offset_factor_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-        let seed = matches
-            .get_one::<u64>("seed")
-            .map(|&val| val) // Map the reference to its value
-            .unwrap_or_else(|| {
-                // Use the current system time as a seed if None.
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .expect("Time went backwards.")
-                    .as_secs()
-            });
+        let (seed, p0, pn, c0, cn) = dynamic_values.unwrap_or_else(|| {
+            let seed = matches
+                .get_one::<u64>("seed")
+                .map(|&val| val) // Map the reference to its value
+                .unwrap_or_else(|| {
+                    // Use the current system time as a seed if None.
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .expect("Time went backwards.")
+                        .as_secs()
+                });
 
-        draw(
-            px_per_side,
-            detail_level,
-            initial_position_offset_factor,
-            subsequent_position_offset_factor,
-            initial_color_offset_factor,
-            subsequent_color_offset_factor,
-            should_show_gaps,
-            seed,
-        );
+            let p0_string = matches
+                .get_one::<String>("initial position offset factor")
+                .unwrap();
+            let pn_string = matches
+                .get_one::<String>("subsequent position offset factor")
+                .unwrap();
+            let c0_string = matches
+                .get_one::<String>("initial color offset factor")
+                .unwrap();
+            let cn_string = matches
+                .get_one::<String>("subsequent color offset factor")
+                .unwrap();
+            let p0 = match parse_range_or_single_value(&p0_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+            let pn = match parse_range_or_single_value(&pn_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+            let c0 = match parse_range_or_single_value(&c0_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+            let cn = match parse_range_or_single_value(&cn_string) {
+                Ok(Either::Left(value)) => value,
+                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
+                Err(err) => panic!("{}", err),
+            };
+            (seed, p0, pn, c0, cn)
+        });
+
+        draw(px, detail, p0, pn, c0, cn, gaps, seed);
     }
 }
 

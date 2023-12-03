@@ -1,6 +1,6 @@
 // Inspiration: https://www.youtube.com/watch?v=uuroYYLYA-w
 use cairo::{Context, Format, ImageSurface};
-use clap::{value_parser, Arg, Command};
+use clap::{value_parser, Arg, ArgGroup, Command};
 use palette::{white_point::D65, IntoColor, Lab, Srgb};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -75,10 +75,12 @@ fn divide(
     px_per_step: f64,
     subsequent_position_offset_factor: f64,
     subsequent_color_offset_factor: f64,
+    entropy_depth_position: u8,
+    entropy_depth_color: u8,
     seed: u64,
     size: u32,
-    max_position_offset_px: f64,
-    max_color_offset_factor: f64,
+    mut max_position_offset_px: f64,
+    mut max_color_offset_factor: f64,
     depth: u8,
 ) {
     if size < 2 {
@@ -88,6 +90,14 @@ fn divide(
     let seed_offset = depth as u64 * MAX_TILES_PER_GRID;
 
     let half = size / 2;
+
+    // Diminish the magnitude of the offsets as depth increases.
+    if depth >= entropy_depth_position {
+        max_position_offset_px *= subsequent_position_offset_factor;
+    }
+    if depth >= entropy_depth_color {
+        max_color_offset_factor *= subsequent_color_offset_factor;
+    }
 
     let n_square_iterations_xy = tiles_per_side / size;
     (0..n_square_iterations_xy)
@@ -170,10 +180,12 @@ fn divide(
         px_per_step,
         subsequent_position_offset_factor,
         subsequent_color_offset_factor,
+        entropy_depth_position,
+        entropy_depth_color,
         seed,
         half,
-        max_position_offset_px * subsequent_position_offset_factor,
-        max_color_offset_factor * subsequent_color_offset_factor,
+        max_position_offset_px,
+        max_color_offset_factor,
         depth + 1,
     );
 }
@@ -337,13 +349,14 @@ enum Either<L, R> {
     Right(R),
 }
 
-fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool) {
+fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool, u8, u8) {
     // Clean up useless parts of the filename if present.
     let arg = arg.strip_prefix("output_").unwrap_or(arg);
     let arg = arg.strip_suffix(".png").unwrap_or(arg);
 
     let parts: Vec<&str> = arg.split('_').collect();
-    if parts.len() != 8 {
+    let is_legacy_format = parts.len() == 8;
+    if !is_legacy_format && parts.len() != 10 {
         panic!("Incorrect format for 'recreate' argument");
     }
 
@@ -364,8 +377,31 @@ fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool) {
         .parse::<f64>()
         .expect("Invalid subsequent color offset format");
     let gaps = parts[7].parse::<u8>().expect("Invalid gaps format") > 0;
+    let (edp, edc) = if is_legacy_format {
+        (0, 1)
+    } else {
+        (
+            parts[8]
+                .parse::<u8>()
+                .expect("Invalid entropy depth (position) format"),
+            parts[9]
+                .parse::<u8>()
+                .expect("Invalid entropy depth (color) format"),
+        )
+    };
 
-    (seed, px, detail.min(MAX_DETAIL_LEVEL), p0, pn, c0, cn, gaps)
+    (
+        seed,
+        px,
+        detail.min(MAX_DETAIL_LEVEL),
+        p0,
+        pn,
+        c0,
+        cn,
+        gaps,
+        edp,
+        edc,
+    )
 }
 
 fn main() {
@@ -438,24 +474,44 @@ fn main() {
             .long("recreate")
             .help("Recreate an image using a previously generated filename.")
             .value_parser(value_parser!(String))
+            // TODO: Instead of having `recreate` be exclusive with all other args, allow other args to overwrite those defined in the filename.
             .exclusive(true))
+        .arg(Arg::new("entropy depth (position)")
+            .long("entropy-depth-position")
+            .visible_alias("--edp")
+            .help("The depth at which initial position offset factors start to diminish.")
+            .default_value("0")
+            .value_parser(value_parser!(u8))
+            .group("advanced"))
+        .arg(Arg::new("entropy depth (color)")
+            .long("entropy-depth-color")
+            .visible_alias("--edc")
+            .help("The depth at which initial color offset factors start to diminish.")
+            .default_value("1")
+            .value_parser(value_parser!(u8))
+            .group("advanced"))
+        .group(ArgGroup::new("Advanced options")
+            .args(["entropy depth (position)", "entropy depth (color)"])
+            .multiple(true))
         .get_matches();
 
     let mut static_values = None;
     let mut dynamic_values = None;
     if let Some(recreate_arg) = matches.get_one::<String>("recreate") {
-        let (seed, px, detail, p0, pn, c0, cn, gaps) = parse_recreate_arg(recreate_arg);
-        static_values = Some((px, detail, gaps));
+        let (seed, px, detail, p0, pn, c0, cn, gaps, edp, edc) = parse_recreate_arg(recreate_arg);
+        static_values = Some((px, detail, gaps, edp, edc));
         dynamic_values = Some((seed, p0, pn, c0, cn));
     }
-    let (px, detail, gaps) = static_values.unwrap_or_else(|| {
+    let (px, detail, gaps, edp, edc) = static_values.unwrap_or_else(|| {
         let px = *matches.get_one::<u32>("pixels per side").unwrap();
         let detail = *matches
             .get_one::<u8>("detail level")
             .unwrap()
             .min(&MAX_DETAIL_LEVEL);
         let gaps = matches.get_flag("show gaps");
-        (px, detail, gaps)
+        let edp = *matches.get_one::<u8>("entropy depth (position)").unwrap();
+        let edc = *matches.get_one::<u8>("entropy depth (color)").unwrap();
+        (px, detail, gaps, edp, edc)
     });
 
     let n_iterations = matches.get_one::<u32>("loop").map_or_else(
@@ -511,7 +567,7 @@ fn main() {
             (seed, p0, pn, c0, cn)
         });
 
-        draw(px, detail, p0, pn, c0, cn, gaps, seed);
+        draw(px, detail, p0, pn, c0, cn, gaps, seed, edp, edc);
     }
 }
 
@@ -528,6 +584,8 @@ fn draw(
     subsequent_color_offset_factor: f64,
     should_show_gaps: bool,
     seed: u64,
+    entropy_depth_position: u8,
+    entropy_depth_color: u8,
 ) {
     // Start the timer.
     let program_timer = Instant::now();
@@ -603,9 +661,11 @@ fn draw(
         px_per_step,
         subsequent_position_offset_factor,
         subsequent_color_offset_factor,
+        entropy_depth_position,
+        entropy_depth_color,
         seed,
         tiles_per_side,
-        initial_position_offset_px * subsequent_position_offset_factor,
+        initial_position_offset_px,
         initial_color_offset_factor,
         0,
     );
@@ -624,6 +684,13 @@ fn draw(
             let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
             let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
 
+            // Then draw the polygon.
+            cr.move_to(p1.0, p1.1);
+            cr.line_to(p2.0, p2.1);
+            cr.line_to(p3.0, p3.1);
+            cr.line_to(p4.0, p4.1);
+            cr.close_path(); // Close the path to create the last line.
+
             // Just take the color of the first vertex.
             let lab_64_color: Lab<D65, f64> = p1.2.unwrap();
             let lab_32_color: Lab<D65, f32> = Lab::<D65, f32>::new(
@@ -637,13 +704,6 @@ fn draw(
                 rgb_color.green.into(),
                 rgb_color.blue.into(),
             );
-
-            // Then draw the polygon.
-            cr.move_to(p1.0, p1.1);
-            cr.line_to(p2.0, p2.1);
-            cr.line_to(p3.0, p3.1);
-            cr.line_to(p4.0, p4.1);
-            cr.close_path(); // Close the path to create the last line.
 
             // By just filling the polygons without a stroke, subtle light
             // traces appear around the edges of each polygon. It looks pretty
@@ -664,7 +724,7 @@ fn draw(
 
     // Save the surface with the seed and config values in the filename.
     let settings_string = format!(
-        "{}_{}_{}_{}_{}_{}_{}",
+        "{}_{}_{}_{}_{}_{}_{}_{}_{}",
         px_per_side,
         detail_level,
         initial_position_offset_factor,
@@ -672,6 +732,8 @@ fn draw(
         initial_color_offset_factor,
         subsequent_color_offset_factor,
         should_show_gaps as u8,
+        entropy_depth_position,
+        entropy_depth_color,
     );
     let filename = format!("output_{}_{}.png", seed, settings_string);
     let mut file = File::create(&filename).expect("Failed to create file");

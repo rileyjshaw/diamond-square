@@ -1,6 +1,6 @@
 // Inspiration: https://www.youtube.com/watch?v=uuroYYLYA-w
 use cairo::{Context, Format, ImageSurface};
-use clap::{value_parser, Arg, ArgGroup, Command};
+use clap::{parser::ValueSource, value_parser, Arg, Command};
 use palette::{white_point::D65, IntoColor, Lab, Srgb};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -314,7 +314,13 @@ fn diamond(
     )
 }
 
-fn parse_range_or_single_value(input: &str) -> Result<Either<f64, (f64, f64)>, String> {
+// Helper enum to handle two types of return values.
+enum RangeOrSingleValue {
+    SingleValue(f64),
+    Range(f64, f64),
+}
+
+fn parse_range_or_single_value(input: &str) -> Result<RangeOrSingleValue, String> {
     // Check if the input is a range (formatted as "[x, y]")
     if input.starts_with('[') && input.ends_with(']') {
         // Remove brackets and split by comma
@@ -333,75 +339,71 @@ fn parse_range_or_single_value(input: &str) -> Result<Either<f64, (f64, f64)>, S
             .parse::<f64>()
             .map_err(|_| "Invalid end value in range".to_string())?;
 
-        Ok(Either::Right((start, end)))
+        Ok(RangeOrSingleValue::Range(start, end))
     } else {
         // Try to parse as a single f64 value.
         let value = input
             .parse::<f64>()
             .map_err(|_| "Invalid single value".to_string())?;
-        Ok(Either::Left(value))
+        Ok(RangeOrSingleValue::SingleValue(value))
     }
 }
 
-// Helper enum to handle two types of return values.
-enum Either<L, R> {
-    Left(L),
-    Right(R),
-}
-
-fn parse_recreate_arg(arg: &str) -> (u64, u32, u8, f64, f64, f64, f64, bool, u8, u8) {
+fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
     // Clean up useless parts of the filename if present.
-    let arg = arg.strip_prefix("output_").unwrap_or(arg);
-    let arg = arg.strip_suffix(".png").unwrap_or(arg);
+    let config_string = config_string
+        .strip_prefix("output_")
+        .unwrap_or(config_string);
+    let config_string = config_string.strip_suffix(".png").unwrap_or(config_string);
 
-    let parts: Vec<&str> = arg.split('_').collect();
+    let parts: Vec<&str> = config_string.split('_').collect();
     let is_legacy_format = parts.len() == 8;
     if !is_legacy_format && parts.len() != 10 {
         panic!("Incorrect format for 'recreate' argument");
     }
 
     // Parse the parts. Add error handling for robustness.
-    let seed = parts[0].parse::<u64>().expect("Invalid seed format");
-    let px = parts[1].parse::<u32>().expect("Invalid px format");
-    let detail = parts[2].parse::<u8>().expect("Invalid detail format");
-    let p0 = parts[3]
-        .parse::<f64>()
-        .expect("Invalid initial position offset format");
-    let pn = parts[4]
-        .parse::<f64>()
-        .expect("Invalid subsequent position offset format");
-    let c0 = parts[5]
-        .parse::<f64>()
-        .expect("Invalid initial color offset format");
-    let cn = parts[6]
-        .parse::<f64>()
-        .expect("Invalid subsequent color offset format");
-    let gaps = parts[7].parse::<u8>().expect("Invalid gaps format") > 0;
-    let (edp, edc) = if is_legacy_format {
-        (0, 1)
+    config.seed = Some(parts[0].parse::<u64>().expect("Invalid seed format"));
+    config.pixels_per_side = Some(parts[1].parse::<u32>().expect("Invalid px format"));
+    config.detail_level = Some(
+        parts[2]
+            .parse::<u8>()
+            .expect("Invalid detail format")
+            .min(MAX_DETAIL_LEVEL),
+    );
+    config.initial_position_offset_factor = Some(parse_range_or_single_value(parts[3]));
+    config.subsequent_position_offset_factor = Some(parse_range_or_single_value(parts[4]));
+    config.initial_color_offset_factor = Some(parse_range_or_single_value(parts[5]));
+    config.subsequent_color_offset_factor = Some(parse_range_or_single_value(parts[6]));
+    config.show_gaps = Some(parts[7].parse::<u8>().expect("Invalid gaps format") > 0);
+    if is_legacy_format {
+        config.entropy_depth_position = Some(0);
+        config.entropy_depth_color = Some(1);
     } else {
-        (
+        config.entropy_depth_position = Some(
             parts[8]
                 .parse::<u8>()
                 .expect("Invalid entropy depth (position) format"),
+        );
+        config.entropy_depth_color = Some(
             parts[9]
                 .parse::<u8>()
                 .expect("Invalid entropy depth (color) format"),
-        )
+        );
     };
+}
 
-    (
-        seed,
-        px,
-        detail.min(MAX_DETAIL_LEVEL),
-        p0,
-        pn,
-        c0,
-        cn,
-        gaps,
-        edp,
-        edc,
-    )
+struct Config {
+    seed: Option<u64>,
+    pixels_per_side: Option<u32>,
+    detail_level: Option<u8>,
+    initial_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
+    subsequent_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
+    initial_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
+    subsequent_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
+    show_gaps: Option<bool>,
+    entropy_depth_position: Option<u8>,
+    entropy_depth_color: Option<u8>,
 }
 
 fn main() {
@@ -473,99 +475,178 @@ fn main() {
             .short('r')
             .long("recreate")
             .help("Recreate an image using a previously generated filename.")
-            .value_parser(value_parser!(String))
-            // TODO: Instead of having `recreate` be exclusive with all other args, allow other args to overwrite those defined in the filename.
-            .exclusive(true))
+            .value_parser(value_parser!(String)))
         .arg(Arg::new("entropy depth (position)")
             .long("entropy-depth-position")
             .visible_alias("--edp")
             .help("The depth at which initial position offset factors start to diminish.")
             .default_value("0")
-            .value_parser(value_parser!(u8))
-            .group("advanced"))
+            .value_parser(value_parser!(u8)))
         .arg(Arg::new("entropy depth (color)")
             .long("entropy-depth-color")
             .visible_alias("--edc")
             .help("The depth at which initial color offset factors start to diminish.")
             .default_value("1")
-            .value_parser(value_parser!(u8))
-            .group("advanced"))
-        .group(ArgGroup::new("Advanced options")
-            .args(["entropy depth (position)", "entropy depth (color)"])
-            .multiple(true))
+            .value_parser(value_parser!(u8)))
         .get_matches();
 
-    let mut static_values = None;
-    let mut dynamic_values = None;
+    let mut config = Config {
+        seed: None,
+        pixels_per_side: None,
+        detail_level: None,
+        initial_position_offset_factor: None,
+        subsequent_position_offset_factor: None,
+        initial_color_offset_factor: None,
+        subsequent_color_offset_factor: None,
+        show_gaps: None,
+        entropy_depth_position: None,
+        entropy_depth_color: None,
+    };
+
     if let Some(recreate_arg) = matches.get_one::<String>("recreate") {
-        let (seed, px, detail, p0, pn, c0, cn, gaps, edp, edc) = parse_recreate_arg(recreate_arg);
-        static_values = Some((px, detail, gaps, edp, edc));
-        dynamic_values = Some((seed, p0, pn, c0, cn));
+        populate_config_from_recreate_arg(&mut config, recreate_arg);
     }
-    let (px, detail, gaps, edp, edc) = static_values.unwrap_or_else(|| {
-        let px = *matches.get_one::<u32>("pixels per side").unwrap();
-        let detail = *matches
-            .get_one::<u8>("detail level")
-            .unwrap()
-            .min(&MAX_DETAIL_LEVEL);
-        let gaps = matches.get_flag("show gaps");
-        let edp = *matches.get_one::<u8>("entropy depth (position)").unwrap();
-        let edc = *matches.get_one::<u8>("entropy depth (color)").unwrap();
-        (px, detail, gaps, edp, edc)
-    });
+
+    if config.seed.is_none() {
+        config.seed = matches.get_one::<u64>("seed").copied();
+    }
+
+    if config.pixels_per_side.is_none()
+        || matches
+            .value_source("pixels per side")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.pixels_per_side = matches.get_one::<u32>("pixels per side").copied();
+    }
+
+    if config.detail_level.is_none()
+        || matches
+            .value_source("detail level")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.detail_level = Some(
+            matches
+                .get_one::<u8>("detail level")
+                .copied()
+                .unwrap()
+                .min(MAX_DETAIL_LEVEL),
+        );
+    }
+
+    if config.initial_position_offset_factor.is_none()
+        || matches
+            .value_source("initial position offset factor")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.initial_position_offset_factor = Some(parse_range_or_single_value(
+            matches
+                .get_one::<String>("initial position offset factor")
+                .unwrap(),
+        ));
+    }
+
+    if config.subsequent_position_offset_factor.is_none()
+        || matches
+            .value_source("subsequent position offset factor")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.subsequent_position_offset_factor = Some(parse_range_or_single_value(
+            matches
+                .get_one::<String>("subsequent position offset factor")
+                .unwrap(),
+        ));
+    }
+
+    if config.initial_color_offset_factor.is_none()
+        || matches
+            .value_source("initial color offset factor")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.initial_color_offset_factor = Some(parse_range_or_single_value(
+            matches
+                .get_one::<String>("initial color offset factor")
+                .unwrap(),
+        ));
+    }
+
+    if config.subsequent_color_offset_factor.is_none()
+        || matches
+            .value_source("subsequent color offset factor")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.subsequent_color_offset_factor = Some(parse_range_or_single_value(
+            matches
+                .get_one::<String>("subsequent color offset factor")
+                .unwrap(),
+        ));
+    }
+
+    if config.show_gaps.is_none()
+        || matches
+            .value_source("show gaps")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.show_gaps = Some(matches.get_flag("show gaps"));
+    }
+
+    if config.entropy_depth_position.is_none()
+        || matches
+            .value_source("entropy depth (position)")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.entropy_depth_position = matches.get_one::<u8>("entropy depth (position)").copied();
+    }
+
+    if config.entropy_depth_color.is_none()
+        || matches
+            .value_source("entropy depth (color)")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
+        config.entropy_depth_color = matches.get_one::<u8>("entropy depth (color)").copied();
+    }
 
     let n_iterations = matches.get_one::<u32>("loop").map_or_else(
         || 1,                                                            // Default if --loop is unset
         |&loop_value| if loop_value > 0 { loop_value } else { 1 << 31 }, // Transform "0" to 2^31
     );
 
-    for _ in 0..n_iterations {
-        let (seed, p0, pn, c0, cn) = dynamic_values.unwrap_or_else(|| {
-            let seed = matches
-                .get_one::<u64>("seed")
-                .map(|&val| val) // Map the reference to its value
-                .unwrap_or_else(|| {
-                    // Use the current system time as a seed if None.
-                    SystemTime::now()
-                        .duration_since(oct_31_2023)
-                        .expect("Time went backwards.")
-                        .as_millis() as u64
-                });
+    let (px, detail, gaps, edp, edc) = (
+        config.pixels_per_side.unwrap(),
+        config.detail_level.unwrap(),
+        config.show_gaps.unwrap(),
+        config.entropy_depth_position.unwrap(),
+        config.entropy_depth_color.unwrap(),
+    );
 
-            let p0_string = matches
-                .get_one::<String>("initial position offset factor")
-                .unwrap();
-            let pn_string = matches
-                .get_one::<String>("subsequent position offset factor")
-                .unwrap();
-            let c0_string = matches
-                .get_one::<String>("initial color offset factor")
-                .unwrap();
-            let cn_string = matches
-                .get_one::<String>("subsequent color offset factor")
-                .unwrap();
-            let p0 = match parse_range_or_single_value(&p0_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-            let pn = match parse_range_or_single_value(&pn_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-            let c0 = match parse_range_or_single_value(&c0_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-            let cn = match parse_range_or_single_value(&cn_string) {
-                Ok(Either::Left(value)) => value,
-                Ok(Either::Right((start, end))) => round(rng.gen_range(start..=end), 3),
-                Err(err) => panic!("{}", err),
-            };
-            (seed, p0, pn, c0, cn)
+    for _ in 0..n_iterations {
+        let seed = config.seed.unwrap_or_else(|| {
+            // Use the current system time as a seed if None.
+            SystemTime::now()
+                .duration_since(oct_31_2023)
+                .expect("Time went backwards.")
+                .as_millis() as u64
         });
+
+        let p0 = match config.initial_position_offset_factor.as_ref().unwrap() {
+            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
+            Err(err) => panic!("{}", err),
+        };
+        let pn = match config.subsequent_position_offset_factor.as_ref().unwrap() {
+            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
+            Err(err) => panic!("{}", err),
+        };
+        let c0 = match config.initial_color_offset_factor.as_ref().unwrap() {
+            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
+            Err(err) => panic!("{}", err),
+        };
+        let cn = match config.subsequent_color_offset_factor.as_ref().unwrap() {
+            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
+            Err(err) => panic!("{}", err),
+        };
 
         draw(px, detail, p0, pn, c0, cn, gaps, seed, edp, edc);
     }

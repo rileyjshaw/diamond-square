@@ -488,6 +488,11 @@ fn main() {
             .help("The depth at which initial color offset factors start to diminish.")
             .default_value("1")
             .value_parser(value_parser!(u8)))
+        .arg(Arg::new("open image")
+            .short('o')
+            .long("open")
+            .help("Show images in Preview after creation.")
+            .action(clap::ArgAction::SetTrue))
         .get_matches();
 
     let mut config = Config {
@@ -610,6 +615,8 @@ fn main() {
         |&loop_value| if loop_value > 0 { loop_value } else { 1 << 31 }, // Transform "0" to 2^31
     );
 
+    let open_image = matches.get_flag("open image");
+
     let (px, detail, gaps, edp, edc) = (
         config.pixels_per_side.unwrap(),
         config.detail_level.unwrap(),
@@ -648,7 +655,7 @@ fn main() {
             Err(err) => panic!("{}", err),
         };
 
-        draw(px, detail, p0, pn, c0, cn, gaps, seed, edp, edc);
+        draw(px, detail, p0, pn, c0, cn, gaps, seed, edp, edc, open_image);
     }
 }
 
@@ -667,6 +674,7 @@ fn draw(
     seed: u64,
     entropy_depth_position: u8,
     entropy_depth_color: u8,
+    should_open_image: bool,
 ) {
     // Start the timer.
     let program_timer = Instant::now();
@@ -830,7 +838,9 @@ fn draw(
     );
 
     // Open the image in Preview.
-    if let Err(e) = std::process::Command::new("open").arg(filename).status() {
-        eprintln!("Failed to open the file: {}", e);
+    if should_open_image {
+        if let Err(e) = std::process::Command::new("open").arg(filename).status() {
+            eprintln!("Failed to open the file: {}", e);
+        }
     }
 }

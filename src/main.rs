@@ -355,6 +355,7 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
         .strip_prefix("output_")
         .unwrap_or(config_string);
     let config_string = config_string.strip_suffix(".png").unwrap_or(config_string);
+    let config_string = config_string.strip_suffix(".jpg").unwrap_or(config_string);
 
     let parts: Vec<&str> = config_string.split('_').collect();
     let is_legacy_format = parts.len() == 8;
@@ -478,13 +479,14 @@ fn main() {
             .value_parser(value_parser!(String)))
         .arg(Arg::new("entropy depth (position)")
             .long("entropy-depth-position")
-            .visible_alias("--edp")
+            .visible_alias("edp")
             .help("The depth at which initial position offset factors start to diminish.")
             .default_value("0")
             .value_parser(value_parser!(u8)))
         .arg(Arg::new("entropy depth (color)")
             .long("entropy-depth-color")
-            .visible_alias("--edc")
+            .visible_alias("edc")
+            .alias("entropy-depth-colour")
             .help("The depth at which initial color offset factors start to diminish.")
             .default_value("1")
             .value_parser(value_parser!(u8)))

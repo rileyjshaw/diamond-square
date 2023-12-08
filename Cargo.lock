@@ -179,6 +179,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "diamond-square"
+version = "0.1.0"
+dependencies = [
+ "cairo-rs",
+ "clap",
+ "palette",
+ "rand",
+ "rayon",
+]
+
+[[package]]
 name = "either"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -581,17 +592,6 @@ checksum = "5ce3fb6ad83f861aac485e76e1985cd109d9a3713802152be56c3b1f0e0658ed"
 dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
-]
-
-[[package]]
-name = "rust-diamond-square"
-version = "0.1.0"
-dependencies = [
- "cairo-rs",
- "clap",
- "palette",
- "rand",
- "rayon",
 ]
 
 [[package]]

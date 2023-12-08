@@ -1,5 +1,5 @@
 [package]
-name = "rust-diamond-square"
+name = "diamond-square"
 version = "0.1.0"
 edition = "2021"
 

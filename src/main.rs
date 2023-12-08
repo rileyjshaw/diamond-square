@@ -37,6 +37,10 @@ fn round(x: f64, n: u32) -> f64 {
     (x * power_of_10).round() / power_of_10
 }
 
+fn is_out_of_bounds(vertex: (f64, f64, Option<Lab<D65, f64>>), max_value: u32) -> bool {
+    vertex.0 < 0.0 || vertex.0 >= max_value as f64 || vertex.1 < 0.0 || vertex.1 >= max_value as f64
+}
+
 // Add a random position and color offset to a vertex.
 fn introduce_entropy(
     rng: &mut SmallRng,
@@ -70,13 +74,12 @@ fn introduce_entropy(
 
 fn divide(
     vertex_positions: &mut Vec<(f64, f64, Option<Lab<D65, f64>>)>,
+    config: &InitializedConfig,
     tiles_per_side: u32,
     vertices_per_side: u32,
     px_per_step: f64,
     subsequent_position_offset_factor: f64,
     subsequent_color_offset_factor: f64,
-    entropy_depth_position: u8,
-    entropy_depth_color: u8,
     seed: u64,
     size: u32,
     mut max_position_offset_px: f64,
@@ -92,10 +95,10 @@ fn divide(
     let half = size / 2;
 
     // Diminish the magnitude of the offsets as depth increases.
-    if depth >= entropy_depth_position {
+    if depth >= config.entropy_depth_position {
         max_position_offset_px *= subsequent_position_offset_factor;
     }
-    if depth >= entropy_depth_color {
+    if depth >= config.entropy_depth_color {
         max_color_offset_factor *= subsequent_color_offset_factor;
     }
 
@@ -175,13 +178,12 @@ fn divide(
 
     divide(
         vertex_positions,
+        config,
         tiles_per_side,
         vertices_per_side,
         px_per_step,
         subsequent_position_offset_factor,
         subsequent_color_offset_factor,
-        entropy_depth_position,
-        entropy_depth_color,
         seed,
         half,
         max_position_offset_px,
@@ -365,7 +367,7 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
 
     // Parse the parts. Add error handling for robustness.
     config.seed = Some(parts[0].parse::<u64>().expect("Invalid seed format"));
-    config.pixels_per_side = Some(parts[1].parse::<u32>().expect("Invalid px format"));
+    config.px_per_side = Some(parts[1].parse::<u32>().expect("Invalid px format"));
     config.detail_level = Some(
         parts[2]
             .parse::<u8>()
@@ -376,7 +378,7 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
     config.subsequent_position_offset_factor = Some(parse_range_or_single_value(parts[4]));
     config.initial_color_offset_factor = Some(parse_range_or_single_value(parts[5]));
     config.subsequent_color_offset_factor = Some(parse_range_or_single_value(parts[6]));
-    config.show_gaps = Some(parts[7].parse::<u8>().expect("Invalid gaps format") > 0);
+    config.should_show_gaps = Some(parts[7].parse::<u8>().expect("Invalid gaps format") > 0);
     if is_legacy_format {
         config.entropy_depth_position = Some(0);
         config.entropy_depth_color = Some(1);
@@ -396,23 +398,60 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
 
 struct Config {
     seed: Option<u64>,
-    pixels_per_side: Option<u32>,
+    px_per_side: Option<u32>,
     detail_level: Option<u8>,
     initial_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
     subsequent_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
     initial_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
     subsequent_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
-    show_gaps: Option<bool>,
+    should_show_gaps: Option<bool>,
     entropy_depth_position: Option<u8>,
     entropy_depth_color: Option<u8>,
 }
 
+struct InitializedConfig {
+    seed: Option<u64>,
+    px_per_side: u32,
+    detail_level: u8,
+    initial_position_offset_factor: Result<RangeOrSingleValue, String>,
+    subsequent_position_offset_factor: Result<RangeOrSingleValue, String>,
+    initial_color_offset_factor: Result<RangeOrSingleValue, String>,
+    subsequent_color_offset_factor: Result<RangeOrSingleValue, String>,
+    should_show_gaps: bool,
+    entropy_depth_position: u8,
+    entropy_depth_color: u8,
+}
+
+impl Config {
+    fn initialize(self) -> Result<InitializedConfig, &'static str> {
+        Ok(InitializedConfig {
+            seed: self.seed,
+            px_per_side: self.px_per_side.ok_or("px_per_side is missing")?,
+            detail_level: self.detail_level.ok_or("detail_level is missing")?,
+            initial_position_offset_factor: self
+                .initial_position_offset_factor
+                .ok_or("initial_position_offset_factor is missing")?,
+            subsequent_position_offset_factor: self
+                .subsequent_position_offset_factor
+                .ok_or("subsequent_position_offset_factor is missing")?,
+            initial_color_offset_factor: self
+                .initial_color_offset_factor
+                .ok_or("initial_color_offset_factor is missing")?,
+            subsequent_color_offset_factor: self
+                .subsequent_color_offset_factor
+                .ok_or("subsequent_color_offset_factor is missing")?,
+            should_show_gaps: self.should_show_gaps.ok_or("show_gaps is missing")?,
+            entropy_depth_position: self
+                .entropy_depth_position
+                .ok_or("entropy_depth_position is missing")?,
+            entropy_depth_color: self
+                .entropy_depth_color
+                .ok_or("entropy_depth_color is missing")?,
+        })
+    }
+}
+
 fn main() {
-    let mut rng = SmallRng::from_entropy();
-
-    // Halloween, also when I got my appendix removed.
-    let oct_31_2023: SystemTime = UNIX_EPOCH + Duration::from_secs(1698710400);
-
     let matches = Command::new("Diamond-square image generator")
         .version("1.0")
         .author("Riley J. Shaw <i@rileyjshaw.com>")
@@ -499,13 +538,13 @@ fn main() {
 
     let mut config = Config {
         seed: None,
-        pixels_per_side: None,
+        px_per_side: None,
         detail_level: None,
         initial_position_offset_factor: None,
         subsequent_position_offset_factor: None,
         initial_color_offset_factor: None,
         subsequent_color_offset_factor: None,
-        show_gaps: None,
+        should_show_gaps: None,
         entropy_depth_position: None,
         entropy_depth_color: None,
     };
@@ -518,12 +557,12 @@ fn main() {
         config.seed = matches.get_one::<u64>("seed").copied();
     }
 
-    if config.pixels_per_side.is_none()
+    if config.px_per_side.is_none()
         || matches
             .value_source("pixels per side")
             .is_some_and(|source| source == ValueSource::CommandLine)
     {
-        config.pixels_per_side = matches.get_one::<u32>("pixels per side").copied();
+        config.px_per_side = matches.get_one::<u32>("pixels per side").copied();
     }
 
     if config.detail_level.is_none()
@@ -588,12 +627,12 @@ fn main() {
         ));
     }
 
-    if config.show_gaps.is_none()
+    if config.should_show_gaps.is_none()
         || matches
             .value_source("show gaps")
             .is_some_and(|source| source == ValueSource::CommandLine)
     {
-        config.show_gaps = Some(matches.get_flag("show gaps"));
+        config.should_show_gaps = Some(matches.get_flag("show gaps"));
     }
 
     if config.entropy_depth_position.is_none()
@@ -617,47 +656,18 @@ fn main() {
         |&loop_value| if loop_value > 0 { loop_value } else { 1 << 31 }, // Transform "0" to 2^31
     );
 
-    let open_image = matches.get_flag("open image");
+    let should_open_image = matches.get_flag("open image");
 
-    let (px, detail, gaps, edp, edc) = (
-        config.pixels_per_side.unwrap(),
-        config.detail_level.unwrap(),
-        config.show_gaps.unwrap(),
-        config.entropy_depth_position.unwrap(),
-        config.entropy_depth_color.unwrap(),
-    );
-
-    for _ in 0..n_iterations {
-        let seed = config.seed.unwrap_or_else(|| {
-            // Use the current system time as a seed if None.
-            SystemTime::now()
-                .duration_since(oct_31_2023)
-                .expect("Time went backwards.")
-                .as_millis() as u64
-        });
-
-        let p0 = match config.initial_position_offset_factor.as_ref().unwrap() {
-            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
-            Err(err) => panic!("{}", err),
-        };
-        let pn = match config.subsequent_position_offset_factor.as_ref().unwrap() {
-            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
-            Err(err) => panic!("{}", err),
-        };
-        let c0 = match config.initial_color_offset_factor.as_ref().unwrap() {
-            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
-            Err(err) => panic!("{}", err),
-        };
-        let cn = match config.subsequent_color_offset_factor.as_ref().unwrap() {
-            Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-            Ok(RangeOrSingleValue::Range(start, end)) => round(rng.gen_range(*start..=*end), 3),
-            Err(err) => panic!("{}", err),
-        };
-
-        draw(px, detail, p0, pn, c0, cn, gaps, seed, edp, edc, open_image);
+    match config.initialize() {
+        Ok(initialized_config) => {
+            for _ in 0..n_iterations {
+                draw(&initialized_config, should_open_image);
+            }
+        }
+        Err(e) => {
+            // Handle the error (e.g., log the error, notify the user)
+            eprintln!("Failed to initialize config: {}", e);
+        }
     }
 }
 
@@ -665,36 +675,71 @@ fn get_vertex_index(x: u32, y: u32, vertices_per_side: u32) -> usize {
     (x + y * vertices_per_side) as usize
 }
 
-fn draw(
-    px_per_side: u32,
-    detail_level: u8,
-    initial_position_offset_factor: f64,
-    subsequent_position_offset_factor: f64,
-    initial_color_offset_factor: f64,
-    subsequent_color_offset_factor: f64,
-    should_show_gaps: bool,
-    seed: u64,
-    entropy_depth_position: u8,
-    entropy_depth_color: u8,
-    should_open_image: bool,
-) {
+fn draw(config: &InitializedConfig, should_open_image: bool) {
     // Start the timer.
     let program_timer = Instant::now();
     let mut section_timer = Instant::now();
 
+    // Halloween, also when I got my appendix removed.
+    let oct_31_2023: SystemTime = UNIX_EPOCH + Duration::from_secs(1698710400);
+
+    let seed = config.seed.unwrap_or_else(|| {
+        // Use the current system time as a seed if None.
+        SystemTime::now()
+            .duration_since(oct_31_2023)
+            .expect("Time went backwards.")
+            .as_millis() as u64
+    });
+
     let mut rng = SmallRng::seed_from_u64(seed);
+    let mut unseeded_rng = SmallRng::from_entropy();
+
+    let initial_position_offset_factor = match config.initial_position_offset_factor.as_ref() {
+        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+        Ok(RangeOrSingleValue::Range(start, end)) => {
+            round(unseeded_rng.gen_range(*start..=*end), 3)
+        }
+        Err(err) => panic!("{}", err),
+    };
+    let subsequent_position_offset_factor = match config.subsequent_position_offset_factor.as_ref()
+    {
+        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+        Ok(RangeOrSingleValue::Range(start, end)) => {
+            round(unseeded_rng.gen_range(*start..=*end), 3)
+        }
+        Err(err) => panic!("{}", err),
+    };
+    let initial_color_offset_factor = match config.initial_color_offset_factor.as_ref() {
+        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+        Ok(RangeOrSingleValue::Range(start, end)) => {
+            round(unseeded_rng.gen_range(*start..=*end), 3)
+        }
+        Err(err) => panic!("{}", err),
+    };
+    let subsequent_color_offset_factor = match config.subsequent_color_offset_factor.as_ref() {
+        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
+        Ok(RangeOrSingleValue::Range(start, end)) => {
+            round(unseeded_rng.gen_range(*start..=*end), 3)
+        }
+        Err(err) => panic!("{}", err),
+    };
 
     // Derived constants:
-    let tiles_per_side: u32 = 1 << detail_level; // Must be a power of 2.
+    let tiles_per_side: u32 = 1 << config.detail_level; // Must be a power of 2.
     let vertices_per_side: u32 = tiles_per_side + 1;
-    let px_per_step: f64 = px_per_side as f64 / tiles_per_side as f64;
-    let initial_position_offset_px: f64 = px_per_side as f64 * initial_position_offset_factor;
+    let px_per_step: f64 = config.px_per_side as f64 / tiles_per_side as f64;
+    let initial_position_offset_px: f64 =
+        config.px_per_side as f64 * initial_position_offset_factor;
 
     let mut vertex_positions: Vec<(f64, f64, Option<Lab<D65, f64>>)> =
         vec![(0.0, 0.0, None); (vertices_per_side as u64 * vertices_per_side as u64) as usize];
 
-    let surface = ImageSurface::create(Format::ARgb32, px_per_side as i32, px_per_side as i32)
-        .expect("Failed to create a surface");
+    let surface = ImageSurface::create(
+        Format::ARgb32,
+        config.px_per_side as i32,
+        config.px_per_side as i32,
+    )
+    .expect("Failed to create a surface");
 
     // Create a context for the surface.
     let cr = Context::new(&surface).expect("Failed to create a context");
@@ -723,7 +768,7 @@ fn draw(
     );
     vertex_positions[get_vertex_index(tiles_per_side, 0, vertices_per_side)] = introduce_entropy(
         &mut rng,
-        (px_per_side as f64, 0.0, Some(c2)),
+        (config.px_per_side as f64, 0.0, Some(c2)),
         initial_position_offset_px,
         Some(0.0..PI / 2.0),
         0.0,
@@ -731,14 +776,18 @@ fn draw(
     vertex_positions[get_vertex_index(tiles_per_side, tiles_per_side, vertices_per_side)] =
         introduce_entropy(
             &mut rng,
-            (px_per_side as f64, px_per_side as f64, Some(c3)),
+            (
+                config.px_per_side as f64,
+                config.px_per_side as f64,
+                Some(c3),
+            ),
             initial_position_offset_px,
             Some(3.0 * PI / 2.0..2.0 * PI),
             0.0,
         );
     vertex_positions[get_vertex_index(0, tiles_per_side, vertices_per_side)] = introduce_entropy(
         &mut rng,
-        (0.0, px_per_side as f64, Some(c4)),
+        (0.0, config.px_per_side as f64, Some(c4)),
         initial_position_offset_px,
         Some(PI..3.0 * PI / 2.0),
         0.0,
@@ -747,13 +796,12 @@ fn draw(
     // Calculate the rest of the vertex positions using the diamond-square algorithm.
     divide(
         &mut vertex_positions,
+        config,
         tiles_per_side,
         vertices_per_side,
         px_per_step,
         subsequent_position_offset_factor,
         subsequent_color_offset_factor,
-        entropy_depth_position,
-        entropy_depth_color,
         seed,
         tiles_per_side,
         initial_position_offset_px,
@@ -774,6 +822,14 @@ fn draw(
             let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
             let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
             let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
+
+            if is_out_of_bounds(p1, config.px_per_side)
+                && is_out_of_bounds(p2, config.px_per_side)
+                && is_out_of_bounds(p3, config.px_per_side)
+                && is_out_of_bounds(p4, config.px_per_side)
+            {
+                continue;
+            }
 
             // Then draw the polygon.
             cr.move_to(p1.0, p1.1);
@@ -799,7 +855,7 @@ fn draw(
             // By just filling the polygons without a stroke, subtle light
             // traces appear around the edges of each polygon. It looks pretty
             // good.
-            if should_show_gaps {
+            if config.should_show_gaps {
                 cr.fill().expect("Failed to fill");
             } else {
                 cr.fill_preserve().expect("Failed to fill");
@@ -816,15 +872,15 @@ fn draw(
     // Save the surface with the seed and config values in the filename.
     let settings_string = format!(
         "{}_{}_{}_{}_{}_{}_{}_{}_{}",
-        px_per_side,
-        detail_level,
+        config.px_per_side,
+        config.detail_level,
         initial_position_offset_factor,
         subsequent_position_offset_factor,
         initial_color_offset_factor,
         subsequent_color_offset_factor,
-        should_show_gaps as u8,
-        entropy_depth_position,
-        entropy_depth_color,
+        config.should_show_gaps as u8,
+        config.entropy_depth_position,
+        config.entropy_depth_color,
     );
     let filename = format!("output_{}_{}.png", seed, settings_string);
     let mut file = File::create(&filename).expect("Failed to create file");

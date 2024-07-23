@@ -553,7 +553,11 @@ fn main() {
         populate_config_from_recreate_arg(&mut config, recreate_arg);
     }
 
-    if config.seed.is_none() {
+    if config.seed.is_none()
+        || matches
+            .value_source("seed")
+            .is_some_and(|source| source == ValueSource::CommandLine)
+    {
         config.seed = matches.get_one::<u64>("seed").copied();
     }
 
@@ -660,6 +664,7 @@ fn main() {
 
     match config.initialize() {
         Ok(initialized_config) => {
+            eprintln!("Configuration loaded. Please wait while I get creative!");
             for _ in 0..n_iterations {
                 draw(&initialized_config, should_open_image);
             }

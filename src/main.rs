@@ -486,7 +486,7 @@ fn main() {
             .short('y')
             .long("initial-color-offset")
             .aliases(&["c0", "initial-colour-offset"])
-            .help("A percentage or range.\n\tLow: colors defined by the corners.\n\tHigh: distinct inner colors.\n")
+            .help("A percentage or range:\n\tLow: colors defined by the corners.\n\tHigh: distinct inner colors.\n")
             .default_value("[0.3,1.0]")
             .value_parser(value_parser!(String)))
         .arg(Arg::new("subsequent color offset factor")
@@ -664,8 +664,9 @@ fn main() {
 
     match config.initialize() {
         Ok(initialized_config) => {
-            eprintln!("Configuration loaded. Please wait while I get creative!");
-            for _ in 0..n_iterations {
+            println!("Configuration loaded. Please wait while I get creative!");
+            for i in 0..n_iterations {
+                println!("\nDreaming up image {} of {}…", i + 1, n_iterations);
                 draw(&initialized_config, should_open_image);
             }
         }
@@ -896,7 +897,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
 
     // Print a completion message.
     println!(
-        "Image generation complete (Σ {:.2} sec).\n",
+        "Image generation complete (Σ {:.2} sec).",
         program_timer.elapsed().as_secs_f64()
     );
 

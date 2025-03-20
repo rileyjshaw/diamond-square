@@ -1,7 +1,7 @@
 // Inspiration: https://www.youtube.com/watch?v=uuroYYLYA-w
 use cairo::{Context, Format, ImageSurface};
 use clap::{parser::ValueSource, value_parser, Arg, Command};
-use palette::{white_point::D65, IntoColor, Lab, Srgb};
+use palette::{white_point::D65, FromColor, IntoColor, Lab, LabHue, Lch, Srgb};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -15,13 +15,11 @@ const MAX_TILES_PER_SIDE: u64 = 1 << MAX_DETAIL_LEVEL;
 const MAX_TILES_PER_GRID: u64 = MAX_TILES_PER_SIDE * MAX_TILES_PER_SIDE;
 
 fn get_random_color(rng: &mut SmallRng) -> Lab<D65, f64> {
-    // Generate random values for L, a, and b
-    // Assuming L ranges from 0 to 100, a and b from -128 to 127
-    let l: f64 = rng.gen_range(0.0..=100.0);
-    let a: f64 = rng.gen_range(-128.0..=127.0);
-    let b: f64 = rng.gen_range(-128.0..=127.0);
-
-    Lab::new(l, a, b)
+    let h: f64 = rng.gen_range(0.0..=360.0); // Full hue range
+    let l: f64 = rng.gen_range(Lch::<D65, f64>::min_l()..=Lch::<D65, f64>::max_l());
+    let c: f64 = rng.gen_range(Lch::<D65, f64>::min_chroma()..=Lch::<D65, f64>::max_chroma());
+    let lch = Lch::new(l, c, LabHue::from_degrees(h));
+    Lab::from_color(lch)
 }
 
 fn add_vectors(a: &[f64], b: &[f64]) -> Vec<f64> {
@@ -57,19 +55,29 @@ fn introduce_entropy(
     let x_offset = magnitude * angle.cos();
     let y_offset = magnitude * angle.sin();
 
-    // The color offset is generated as a percentage of the vertex’s color.
-    let l_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 100.0;
-    let a_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 127.0;
-    let b_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 127.0;
+    let lab_color = vertex.2.unwrap();
+    let lch_color = Lch::<D65, f64>::from_color(lab_color);
 
-    // Compute the new values.
+    let min_l = Lch::<D65, f64>::min_l();
+    let max_l = Lch::<D65, f64>::max_l();
+    let min_c = Lch::<D65, f64>::min_chroma();
+    let max_c = Lch::<D65, f64>::max_chroma();
+
+    // Use adaptive offset for lightness and chroma.
+    let new_l = calculate_adaptive_offset(rng, min_l, max_l, lch_color.l, max_color_offset_factor);
+    let new_chroma =
+        calculate_adaptive_offset(rng, min_c, max_c, lch_color.chroma, max_color_offset_factor);
+
+    // Use simple offset for hue, since hue doesn’t have bounds.
+    let h_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 180.0;
+    let new_hue = (lch_color.hue.into_degrees() + h_offset) % 360.0;
+
     let x = vertex.0 + x_offset;
     let y = vertex.1 - y_offset; // Subtract y since the y-axis is flipped.
-    let l = (vertex.2.unwrap().l + l_offset).clamp(0.0, 100.0);
-    let a = (vertex.2.unwrap().a + a_offset).clamp(-128.0, 127.0);
-    let b = (vertex.2.unwrap().b + b_offset).clamp(-128.0, 127.0);
+    let new_lch = Lch::new(new_l, new_chroma, LabHue::from_degrees(new_hue));
+    let new_lab: Lab<D65, f64> = Lab::from_color(new_lch);
 
-    (x, y, Some(Lab::new(l, a, b)))
+    (x, y, Some(new_lab))
 }
 
 fn divide(
@@ -907,4 +915,27 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
             eprintln!("Failed to open the file: {}", e);
         }
     }
+}
+
+// Add a random offset, skewed towards the center of the range of possible
+// values for the input. In the following situations, • represents the current
+// value, [ and ] represent the minimum and maximum values, and | | represents
+// the potential random offset range.
+//
+// [     |  •  |     ]
+// [  | •   |        ]
+// [•     |          ]
+// [          |     •]
+fn calculate_adaptive_offset(
+    rng: &mut SmallRng,
+    min_value: f64,
+    max_value: f64,
+    current_value: f64,
+    max_offset_factor: f64,
+) -> f64 {
+    let range = max_value - min_value;
+    let max_offset = max_offset_factor * range;
+    let normalized_position = (current_value - min_value) / range;
+    let random_offset = rng.gen_range(0.0..=max_offset);
+    current_value + random_offset - (normalized_position * max_offset)
 }

@@ -8,6 +8,6 @@ edition = "2021"
 [dependencies]
 cairo-rs = { version = "0.18.3", features = ["png"] }
 clap = "4.4.10"
-palette = "0.7.3"
+palette = "0.7.6"
 rand = { version = "0.8.5", features = ["small_rng"] }
 rayon = "1.8.0"

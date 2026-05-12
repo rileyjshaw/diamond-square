@@ -3,21 +3,29 @@ use cairo::{Context, Format, ImageSurface};
 use clap::{parser::ValueSource, value_parser, Arg, Command};
 use palette::{white_point::D65, FromColor, IntoColor, Lab, LabHue, Lch, Srgb};
 use rand::rngs::SmallRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::fs::File;
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod gpu_renderer;
+
+#[derive(Clone, Copy, Debug)]
+struct Quad {
+    points: [[f64; 2]; 4],
+    color: [f32; 3],
+}
+
 const MAX_DETAIL_LEVEL: u8 = 20;
 const MAX_TILES_PER_SIDE: u64 = 1 << MAX_DETAIL_LEVEL;
 const MAX_TILES_PER_GRID: u64 = MAX_TILES_PER_SIDE * MAX_TILES_PER_SIDE;
 
 fn get_random_color(rng: &mut SmallRng) -> Lab<D65, f64> {
-    let h: f64 = rng.gen_range(0.0..=360.0); // Full hue range
-    let l: f64 = rng.gen_range(Lch::<D65, f64>::min_l()..=Lch::<D65, f64>::max_l());
-    let c: f64 = rng.gen_range(Lch::<D65, f64>::min_chroma()..=Lch::<D65, f64>::max_chroma());
+    let h: f64 = rng.random_range(0.0..=360.0); // Full hue range
+    let l: f64 = rng.random_range(Lch::<D65, f64>::min_l()..=Lch::<D65, f64>::max_l());
+    let c: f64 = rng.random_range(Lch::<D65, f64>::min_chroma()..=Lch::<D65, f64>::max_chroma());
     let lch = Lch::new(l, c, LabHue::from_degrees(h));
     Lab::from_color(lch)
 }
@@ -50,8 +58,8 @@ fn introduce_entropy(
     // The position offset is generated as polar coordinates. This removes the
     // square grid bias of random euclidean coordinates.
     let position_offset_angle_range = position_offset_angle_range.unwrap_or(0.0..2.0 * PI);
-    let angle = rng.gen_range(position_offset_angle_range);
-    let magnitude = rng.gen::<f64>() * max_position_offset_px;
+    let angle = rng.random_range(position_offset_angle_range);
+    let magnitude = rng.random::<f64>() * max_position_offset_px;
     let x_offset = magnitude * angle.cos();
     let y_offset = magnitude * angle.sin();
 
@@ -69,7 +77,7 @@ fn introduce_entropy(
         calculate_adaptive_offset(rng, min_c, max_c, lch_color.chroma, max_color_offset_factor);
 
     // Use simple offset for hue, since hue doesn’t have bounds.
-    let h_offset = rng.gen_range(-max_color_offset_factor..=max_color_offset_factor) * 180.0;
+    let h_offset = rng.random_range(-max_color_offset_factor..=max_color_offset_factor) * 180.0;
     let new_hue = (lch_color.hue.into_degrees() + h_offset) % 360.0;
 
     let x = vertex.0 + x_offset;
@@ -330,6 +338,32 @@ enum RangeOrSingleValue {
     Range(f64, f64),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderBackend {
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl RenderBackend {
+    fn parse(input: &str) -> Result<Self, String> {
+        match input {
+            "auto" => Ok(Self::Auto),
+            "cpu" => Ok(Self::Cpu),
+            "gpu" => Ok(Self::Gpu),
+            _ => Err("renderer must be one of: auto, cpu, gpu".to_string()),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+}
+
 fn parse_range_or_single_value(input: &str) -> Result<RangeOrSingleValue, String> {
     // Check if the input is a range (formatted as "[x, y]")
     if input.starts_with('[') && input.ends_with(']') {
@@ -415,6 +449,7 @@ struct Config {
     should_show_gaps: Option<bool>,
     entropy_depth_position: Option<u8>,
     entropy_depth_color: Option<u8>,
+    render_backend: Option<RenderBackend>,
 }
 
 struct InitializedConfig {
@@ -428,6 +463,7 @@ struct InitializedConfig {
     should_show_gaps: bool,
     entropy_depth_position: u8,
     entropy_depth_color: u8,
+    render_backend: RenderBackend,
 }
 
 impl Config {
@@ -455,6 +491,7 @@ impl Config {
             entropy_depth_color: self
                 .entropy_depth_color
                 .ok_or("entropy_depth_color is missing")?,
+            render_backend: self.render_backend.unwrap_or(RenderBackend::Auto),
         })
     }
 }
@@ -544,6 +581,23 @@ fn main() {
             .long("open")
             .help("Show images in Preview after creation.")
             .action(clap::ArgAction::SetTrue))
+        .arg(Arg::new("renderer")
+            .long("renderer")
+            .help("Rendering backend to use: auto, cpu, or gpu. Auto uses Cairo for gap rendering, and GPU otherwise with CPU fallback.")
+            .default_value("auto")
+            .value_parser(["auto", "cpu", "gpu"]))
+        .arg(Arg::new("use cpu")
+            .long("cpu")
+            .help("Alias for --renderer=cpu.")
+            .conflicts_with("use gpu")
+            .conflicts_with("renderer")
+            .action(clap::ArgAction::SetTrue))
+        .arg(Arg::new("use gpu")
+            .long("gpu")
+            .help("Alias for --renderer=gpu. The GPU renderer does not reproduce Cairo’s antialiased gap effect.")
+            .conflicts_with("use cpu")
+            .conflicts_with("renderer")
+            .action(clap::ArgAction::SetTrue))
         .get_matches();
 
     let mut config = Config {
@@ -557,6 +611,7 @@ fn main() {
         should_show_gaps: None,
         entropy_depth_position: None,
         entropy_depth_color: None,
+        render_backend: None,
     };
 
     if let Some(recreate_arg) = matches.get_one::<String>("recreate") {
@@ -665,6 +720,16 @@ fn main() {
         config.entropy_depth_color = matches.get_one::<u8>("entropy depth (color)").copied();
     }
 
+    if config.render_backend.is_none() {
+        config.render_backend = Some(if matches.get_flag("use cpu") {
+            RenderBackend::Cpu
+        } else if matches.get_flag("use gpu") {
+            RenderBackend::Gpu
+        } else {
+            RenderBackend::parse(matches.get_one::<String>("renderer").unwrap()).unwrap()
+        });
+    }
+
     let n_iterations = matches.get_one::<u32>("loop").map_or_else(
         || 1,                                                            // Default if --loop is unset
         |&loop_value| if loop_value > 0 { loop_value } else { 1 << 31 }, // Transform "0" to 2^31
@@ -708,12 +773,12 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
     });
 
     let mut rng = SmallRng::seed_from_u64(seed);
-    let mut unseeded_rng = SmallRng::from_entropy();
+    let mut unseeded_rng: SmallRng = rand::make_rng();
 
     let initial_position_offset_factor = match config.initial_position_offset_factor.as_ref() {
         Ok(RangeOrSingleValue::SingleValue(value)) => *value,
         Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.gen_range(*start..=*end), 3)
+            round(unseeded_rng.random_range(*start..=*end), 3)
         }
         Err(err) => panic!("{}", err),
     };
@@ -721,21 +786,21 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
     {
         Ok(RangeOrSingleValue::SingleValue(value)) => *value,
         Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.gen_range(*start..=*end), 3)
+            round(unseeded_rng.random_range(*start..=*end), 3)
         }
         Err(err) => panic!("{}", err),
     };
     let initial_color_offset_factor = match config.initial_color_offset_factor.as_ref() {
         Ok(RangeOrSingleValue::SingleValue(value)) => *value,
         Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.gen_range(*start..=*end), 3)
+            round(unseeded_rng.random_range(*start..=*end), 3)
         }
         Err(err) => panic!("{}", err),
     };
     let subsequent_color_offset_factor = match config.subsequent_color_offset_factor.as_ref() {
         Ok(RangeOrSingleValue::SingleValue(value)) => *value,
         Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.gen_range(*start..=*end), 3)
+            round(unseeded_rng.random_range(*start..=*end), 3)
         }
         Err(err) => panic!("{}", err),
     };
@@ -746,23 +811,26 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
     let px_per_step: f64 = config.px_per_side as f64 / tiles_per_side as f64;
     let initial_position_offset_px: f64 =
         config.px_per_side as f64 * initial_position_offset_factor;
+    let requested_backend = config.render_backend;
+    let mut render_backend = select_render_backend(requested_backend, config.should_show_gaps);
+
+    println!(
+        "Using {} rendering{}.",
+        render_backend.label(),
+        if requested_backend == RenderBackend::Auto {
+            " (auto)"
+        } else {
+            ""
+        }
+    );
+    if render_backend == RenderBackend::Gpu && config.should_show_gaps {
+        println!(
+            "Note: GPU rendering does not reproduce Cairo’s antialiased gap effect. Use --cpu for exact gap rendering."
+        );
+    }
 
     let mut vertex_positions: Vec<(f64, f64, Option<Lab<D65, f64>>)> =
         vec![(0.0, 0.0, None); (vertices_per_side as u64 * vertices_per_side as u64) as usize];
-
-    let surface = ImageSurface::create(
-        Format::ARgb32,
-        config.px_per_side as i32,
-        config.px_per_side as i32,
-    )
-    .expect("Failed to create a surface");
-
-    // Create a context for the surface.
-    let cr = Context::new(&surface).expect("Failed to create a context");
-
-    // Set the color for the background.
-    cr.set_source_rgb(1.0, 1.0, 1.0);
-    cr.paint().expect("Failed to paint the background");
 
     println!(
         "Initialization complete (Δ {:.2} sec)",
@@ -831,61 +899,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
     );
     section_timer = Instant::now();
 
-    for y in 0..tiles_per_side {
-        for x in 0..tiles_per_side {
-            // The polygon’s position and color are defined by 4 enclosing vertices.
-            let p1 = vertex_positions[get_vertex_index(x, y, vertices_per_side)];
-            let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
-            let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
-            let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
-
-            if is_out_of_bounds(p1, config.px_per_side)
-                && is_out_of_bounds(p2, config.px_per_side)
-                && is_out_of_bounds(p3, config.px_per_side)
-                && is_out_of_bounds(p4, config.px_per_side)
-            {
-                continue;
-            }
-
-            // Then draw the polygon.
-            cr.move_to(p1.0, p1.1);
-            cr.line_to(p2.0, p2.1);
-            cr.line_to(p3.0, p3.1);
-            cr.line_to(p4.0, p4.1);
-            cr.close_path(); // Close the path to create the last line.
-
-            // Just take the color of the first vertex.
-            let lab_64_color: Lab<D65, f64> = p1.2.unwrap();
-            let lab_32_color: Lab<D65, f32> = Lab::<D65, f32>::new(
-                lab_64_color.l as f32,
-                lab_64_color.a as f32,
-                lab_64_color.b as f32,
-            );
-            let rgb_color: Srgb = lab_32_color.into_color();
-            cr.set_source_rgb(
-                rgb_color.red.into(),
-                rgb_color.green.into(),
-                rgb_color.blue.into(),
-            );
-
-            // By just filling the polygons without a stroke, subtle light
-            // traces appear around the edges of each polygon. It looks pretty
-            // good.
-            if config.should_show_gaps {
-                cr.fill().expect("Failed to fill");
-            } else {
-                cr.fill_preserve().expect("Failed to fill");
-                cr.stroke().expect("Failed to stroke");
-            }
-        }
-    }
-
-    println!(
-        "Drawing complete (Δ {:.2} sec)",
-        section_timer.elapsed().as_secs_f64()
-    );
-
-    // Save the surface with the seed and config values in the filename.
+    // Save the image with the seed and config values in the filename.
     let settings_string = format!(
         "{}_{}_{}_{}_{}_{}_{}_{}_{}",
         config.px_per_side,
@@ -899,13 +913,54 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
         config.entropy_depth_color,
     );
     let filename = format!("output_{}_{}.png", seed, settings_string);
-    let mut file = File::create(&filename).expect("Failed to create file");
-    match surface.write_to_png(&mut file) {
-        Ok(_) => println!("File saved to {}", filename),
-        Err(err) => println!("Error saving file: {}", err),
+
+    let render_result = if render_backend == RenderBackend::Gpu {
+        match render_gpu_to_png(
+            config,
+            tiles_per_side,
+            vertices_per_side,
+            &vertex_positions,
+            &filename,
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) if requested_backend == RenderBackend::Auto => {
+                eprintln!("GPU rendering failed ({err}); falling back to CPU.");
+                render_backend = RenderBackend::Cpu;
+                render_cpu_to_png(
+                    config,
+                    tiles_per_side,
+                    vertices_per_side,
+                    &vertex_positions,
+                    &filename,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        render_cpu_to_png(
+            config,
+            tiles_per_side,
+            vertices_per_side,
+            &vertex_positions,
+            &filename,
+        )
+    };
+
+    match render_result {
+        Ok(()) => {
+            println!(
+                "{} rendering complete (Δ {:.2} sec)",
+                render_backend.label(),
+                section_timer.elapsed().as_secs_f64()
+            );
+            println!("File saved to {}", filename);
+        }
+        Err(err) => {
+            eprintln!("Error rendering image: {}", err);
+            return;
+        }
     }
 
-    // Print a completion message.
     println!(
         "Image generation complete (Σ {:.2} sec).",
         program_timer.elapsed().as_secs_f64()
@@ -913,10 +968,182 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
 
     // Open the image in Preview.
     if should_open_image {
-        if let Err(e) = std::process::Command::new("open").arg(filename).status() {
+        if let Err(e) = std::process::Command::new("open").arg(&filename).status() {
             eprintln!("Failed to open the file: {}", e);
         }
     }
+}
+
+fn select_render_backend(
+    requested_backend: RenderBackend,
+    should_show_gaps: bool,
+) -> RenderBackend {
+    match requested_backend {
+        RenderBackend::Auto if should_show_gaps => RenderBackend::Cpu,
+        RenderBackend::Auto => RenderBackend::Gpu,
+        backend => backend,
+    }
+}
+
+fn lab_to_srgb(color: Lab<D65, f64>) -> [f32; 3] {
+    let rgb_color: Srgb =
+        Lab::<D65, f32>::new(color.l as f32, color.a as f32, color.b as f32).into_color();
+
+    [
+        rgb_color.red.clamp(0.0, 1.0),
+        rgb_color.green.clamp(0.0, 1.0),
+        rgb_color.blue.clamp(0.0, 1.0),
+    ]
+}
+
+fn for_each_visible_quad<F>(
+    vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    px_per_side: u32,
+    mut f: F,
+) where
+    F: FnMut(Quad),
+{
+    let _: Result<(), ()> = try_for_each_visible_quad(
+        vertex_positions,
+        tiles_per_side,
+        vertices_per_side,
+        px_per_side,
+        |quad| {
+            f(quad);
+            Ok(())
+        },
+    );
+}
+
+fn try_for_each_visible_quad<F, E>(
+    vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    px_per_side: u32,
+    mut f: F,
+) -> Result<(), E>
+where
+    F: FnMut(Quad) -> Result<(), E>,
+{
+    for y in 0..tiles_per_side {
+        for x in 0..tiles_per_side {
+            let p1 = vertex_positions[get_vertex_index(x, y, vertices_per_side)];
+            let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
+            let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
+            let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
+
+            if is_out_of_bounds(p1, px_per_side)
+                && is_out_of_bounds(p2, px_per_side)
+                && is_out_of_bounds(p3, px_per_side)
+                && is_out_of_bounds(p4, px_per_side)
+            {
+                continue;
+            }
+
+            let Some(color) = p1.2 else {
+                continue;
+            };
+
+            f(Quad {
+                points: [[p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1], [p4.0, p4.1]],
+                color: lab_to_srgb(color),
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn render_cpu_to_png(
+    config: &InitializedConfig,
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
+    filename: &str,
+) -> Result<(), String> {
+    let surface = ImageSurface::create(
+        Format::ARgb32,
+        config.px_per_side as i32,
+        config.px_per_side as i32,
+    )
+    .map_err(|err| format!("failed to create Cairo surface: {err}"))?;
+    let cr =
+        Context::new(&surface).map_err(|err| format!("failed to create Cairo context: {err}"))?;
+
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.paint()
+        .map_err(|err| format!("failed to paint background: {err}"))?;
+
+    try_for_each_visible_quad(
+        vertex_positions,
+        tiles_per_side,
+        vertices_per_side,
+        config.px_per_side,
+        |quad| -> Result<(), cairo::Error> {
+            let [p1, p2, p3, p4] = quad.points;
+
+            cr.move_to(p1[0], p1[1]);
+            cr.line_to(p2[0], p2[1]);
+            cr.line_to(p3[0], p3[1]);
+            cr.line_to(p4[0], p4[1]);
+            cr.close_path();
+            cr.set_source_rgb(
+                quad.color[0].into(),
+                quad.color[1].into(),
+                quad.color[2].into(),
+            );
+
+            if config.should_show_gaps {
+                cr.fill()?;
+            } else {
+                cr.fill_preserve()?;
+                cr.stroke()?;
+            }
+
+            Ok(())
+        },
+    )
+    .map_err(|err| format!("failed to draw CPU quad: {err}"))?;
+
+    surface.flush();
+
+    let mut file = File::create(filename).map_err(|err| format!("failed to create PNG: {err}"))?;
+    surface
+        .write_to_png(&mut file)
+        .map_err(|err| format!("failed to write PNG: {err}"))
+}
+
+fn render_gpu_to_png(
+    config: &InitializedConfig,
+    tiles_per_side: u32,
+    vertices_per_side: u32,
+    vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
+    filename: &str,
+) -> Result<(), String> {
+    let gpu_renderer = pollster::block_on(gpu_renderer::GpuRenderer::new())?;
+    let mut quads = Vec::with_capacity(estimated_quad_capacity(tiles_per_side));
+
+    for_each_visible_quad(
+        vertex_positions,
+        tiles_per_side,
+        vertices_per_side,
+        config.px_per_side,
+        |quad| quads.push(quad),
+    );
+
+    println!("Prepared {} visible quads for GPU rendering", quads.len());
+
+    let image = gpu_renderer.render_quads(&quads, config.px_per_side, config.px_per_side)?;
+    image
+        .save(filename)
+        .map_err(|err| format!("failed to save GPU PNG: {err}"))
+}
+
+fn estimated_quad_capacity(tiles_per_side: u32) -> usize {
+    let total_quads = u64::from(tiles_per_side) * u64::from(tiles_per_side);
+    total_quads.min(1_000_000) as usize
 }
 
 // Add a random offset, skewed towards the center of the range of possible
@@ -938,6 +1165,39 @@ fn calculate_adaptive_offset(
     let range = max_value - min_value;
     let max_offset = max_offset_factor * range;
     let normalized_position = (current_value - min_value) / range;
-    let random_offset = rng.gen_range(0.0..=max_offset);
+    let random_offset = rng.random_range(0.0..=max_offset);
     current_value + random_offset - (normalized_position * max_offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_backend_uses_gpu_for_normal_rendering() {
+        assert_eq!(
+            select_render_backend(RenderBackend::Auto, false),
+            RenderBackend::Gpu
+        );
+    }
+
+    #[test]
+    fn auto_backend_uses_cpu_for_gap_rendering() {
+        assert_eq!(
+            select_render_backend(RenderBackend::Auto, true),
+            RenderBackend::Cpu
+        );
+    }
+
+    #[test]
+    fn explicit_backend_overrides_auto_selection() {
+        assert_eq!(
+            select_render_backend(RenderBackend::Cpu, false),
+            RenderBackend::Cpu
+        );
+        assert_eq!(
+            select_render_backend(RenderBackend::Gpu, true),
+            RenderBackend::Gpu
+        );
+    }
 }

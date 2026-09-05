@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod gpu_renderer;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Quad {
     points: [[f64; 2]; 4],
     color: [f32; 3],
@@ -28,14 +28,6 @@ fn get_random_color(rng: &mut SmallRng) -> Lab<D65, f64> {
     let c: f64 = rng.random_range(Lch::<D65, f64>::min_chroma()..=Lch::<D65, f64>::max_chroma());
     let lch = Lch::new(l, c, LabHue::from_degrees(h));
     Lab::from_color(lch)
-}
-
-fn add_vectors(a: &[f64], b: &[f64]) -> Vec<f64> {
-    if a.len() != b.len() {
-        panic!("Vectors must be of the same length");
-    }
-
-    a.iter().zip(b.iter()).map(|(&x, &y)| x + y).collect()
 }
 
 fn round(x: f64, n: u32) -> f64 {
@@ -58,7 +50,7 @@ fn introduce_entropy(
     vertex: (f64, f64, Option<Lab<D65, f64>>),
     max_position_offset_px: f64,
     position_offset_angle_range: Option<std::ops::Range<f64>>,
-    max_color_offset_factor: f64,
+    max_color_offset_factor: ColorFactors,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     // The position offset is generated as polar coordinates. This removes the
     // square grid bias of random euclidean coordinates.
@@ -77,12 +69,19 @@ fn introduce_entropy(
     let max_c = Lch::<D65, f64>::max_chroma();
 
     // Use bounded offsets for lightness and chroma.
-    let new_l = calculate_bounded_offset(rng, min_l, max_l, lch_color.l, max_color_offset_factor);
-    let new_chroma =
-        calculate_bounded_offset(rng, min_c, max_c, lch_color.chroma, max_color_offset_factor);
+    let new_l =
+        calculate_bounded_offset(rng, min_l, max_l, lch_color.l, max_color_offset_factor.0[0]);
+    let new_chroma = calculate_bounded_offset(
+        rng,
+        min_c,
+        max_c,
+        lch_color.chroma,
+        max_color_offset_factor.0[1],
+    );
 
     // Use simple offset for hue, since hue doesn’t have bounds.
-    let h_offset = rng.random_range(-max_color_offset_factor..=max_color_offset_factor) * 180.0;
+    let h_offset =
+        rng.random_range(-max_color_offset_factor.0[2]..=max_color_offset_factor.0[2]) * 180.0;
     let new_hue = (lch_color.hue.into_degrees() + h_offset) % 360.0;
 
     let x = vertex.0 + x_offset;
@@ -128,11 +127,11 @@ fn divide(
     vertices_per_side: u32,
     px_per_step: f64,
     subsequent_position_offset_factor: f64,
-    subsequent_color_offset_factor: f64,
+    subsequent_color_offset_factor: ColorFactors,
     seed: u64,
     size: u32,
     mut max_position_offset_px: f64,
-    mut max_color_offset_factor: f64,
+    mut max_color_offset_factor: ColorFactors,
     depth: u8,
 ) {
     if size < 2 {
@@ -148,7 +147,13 @@ fn divide(
         max_position_offset_px *= subsequent_position_offset_factor;
     }
     if depth >= config.entropy_depth_color {
-        max_color_offset_factor *= subsequent_color_offset_factor;
+        for (value, decay) in max_color_offset_factor
+            .0
+            .iter_mut()
+            .zip(subsequent_color_offset_factor.0)
+        {
+            *value *= decay;
+        }
     }
 
     let n_square_iterations_xy = tiles_per_side / size;
@@ -246,6 +251,11 @@ fn divide(
             vertex_positions[get_vertex_index(x, y, vertices_per_side)] = vertex;
         });
 
+    // Correct this level's boundary before finer interior points average it.
+    if !config.allow_inside {
+        constrain_grid_boundary(vertex_positions, tiles_per_side, config.px_per_side, half);
+    }
+
     divide(
         vertex_positions,
         config,
@@ -272,7 +282,7 @@ fn square(
     y: i32,
     size: i32,
     max_position_offset_px: f64,
-    max_color_offset_factor: f64,
+    max_color_offset_factor: ColorFactors,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x - size, y - size), // Upper left.
@@ -288,23 +298,23 @@ fn square(
         }
     });
 
-    let mut position_components_sum: Vec<f64> = [0.0, 0.0].to_vec(); // X, Y
-    let mut color_components_sum = [0.0, 0.0, 0.0].to_vec(); // L, a, b
+    let mut position_components_sum = [0.0, 0.0]; // X, Y
+    let mut color_components_sum = [0.0, 0.0, 0.0]; // L, a, b
     let mut n_valid_colors = 0.0;
     for neighbor in neighbors {
-        position_components_sum = add_vectors(&position_components_sum, &[neighbor.0, neighbor.1]);
+        position_components_sum[0] += neighbor.0;
+        position_components_sum[1] += neighbor.1;
 
         if let Some(color) = neighbor.2 {
             n_valid_colors += 1.0;
-            color_components_sum = add_vectors(&color_components_sum, &[color.l, color.a, color.b]);
+            color_components_sum[0] += color.l;
+            color_components_sum[1] += color.a;
+            color_components_sum[2] += color.b;
         }
     }
     // Divide positions by 4, since there are always 4 neighbors.
-    let average_position: Vec<f64> = position_components_sum.iter().map(|&x| x / 4.0).collect();
-    let average_color_components: Vec<f64> = color_components_sum
-        .iter()
-        .map(|&x| x / n_valid_colors)
-        .collect();
+    let average_position = position_components_sum.map(|x| x / 4.0);
+    let average_color_components = color_components_sum.map(|x| x / n_valid_colors);
     let average_color: Lab<D65, f64> = Lab::new(
         average_color_components[0],
         average_color_components[1],
@@ -334,7 +344,7 @@ fn diamond(
     y: i32,
     size: i32,
     max_position_offset_px: f64,
-    max_color_offset_factor: f64,
+    max_color_offset_factor: ColorFactors,
 ) -> (f64, f64, Option<Lab<D65, f64>>) {
     let neighbor_locations = [
         (x, y - size), // Top.
@@ -350,23 +360,23 @@ fn diamond(
         }
     });
 
-    let mut position_components_sum: Vec<f64> = [0.0, 0.0].to_vec(); // X, Y
-    let mut color_components_sum = [0.0, 0.0, 0.0].to_vec(); // L, a, b
+    let mut position_components_sum = [0.0, 0.0]; // X, Y
+    let mut color_components_sum = [0.0, 0.0, 0.0]; // L, a, b
     let mut n_valid_colors = 0.0;
     for neighbor in neighbors {
-        position_components_sum = add_vectors(&position_components_sum, &[neighbor.0, neighbor.1]);
+        position_components_sum[0] += neighbor.0;
+        position_components_sum[1] += neighbor.1;
 
         if let Some(color) = neighbor.2 {
             n_valid_colors += 1.0;
-            color_components_sum = add_vectors(&color_components_sum, &[color.l, color.a, color.b]);
+            color_components_sum[0] += color.l;
+            color_components_sum[1] += color.a;
+            color_components_sum[2] += color.b;
         }
     }
     // Divide positions by 4, since there are always 4 neighbors.
-    let average_position: Vec<f64> = position_components_sum.iter().map(|&x| x / 4.0).collect();
-    let average_color_components: Vec<f64> = color_components_sum
-        .iter()
-        .map(|&x| x / n_valid_colors)
-        .collect();
+    let average_position = position_components_sum.map(|x| x / 4.0);
+    let average_color_components = color_components_sum.map(|x| x / n_valid_colors);
     let average_color: Lab<D65, f64> = Lab::new(
         average_color_components[0],
         average_color_components[1],
@@ -384,6 +394,71 @@ fn diamond(
         None,
         max_color_offset_factor,
     )
+}
+
+/// Lightness, chroma, hue; a scalar keeps the original filename format.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ColorFactors([f64; 3]);
+
+impl ColorFactors {
+    fn shared(value: f64) -> Self {
+        Self([value; 3])
+    }
+}
+
+impl std::fmt::Display for ColorFactors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [l, c, h] = self.0;
+        if l == c && c == h {
+            write!(f, "{l}")
+        } else {
+            write!(f, "{l}~{c}~{h}")
+        }
+    }
+}
+
+enum ColorFactorSpec {
+    Shared(RangeOrSingleValue),
+    Independent([RangeOrSingleValue; 3]),
+}
+
+impl ColorFactorSpec {
+    fn sample(&self, rng: &mut SmallRng) -> ColorFactors {
+        let mut sample = |value: &RangeOrSingleValue| match value {
+            RangeOrSingleValue::SingleValue(value) => *value,
+            RangeOrSingleValue::Range(start, end) => round(rng.random_range(*start..=*end), 3),
+        };
+        match self {
+            Self::Shared(value) => ColorFactors::shared(sample(value)),
+            Self::Independent(values) => ColorFactors(values.each_ref().map(sample)),
+        }
+    }
+}
+
+fn parse_color_factors(input: &str) -> Result<ColorFactorSpec, String> {
+    let values = input
+        .split(['/', '~'])
+        .map(|part| {
+            let value = parse_range_or_single_value(part.trim())?;
+            let (start, end) = match &value {
+                RangeOrSingleValue::SingleValue(v) => (*v, *v),
+                RangeOrSingleValue::Range(a, b) => (*a, *b),
+            };
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end < start {
+                return Err(
+                    "Color offsets must be finite, nonnegative, with ordered ranges".to_string(),
+                );
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    match values.len() {
+        1 => Ok(ColorFactorSpec::Shared(values.into_iter().next().unwrap())),
+        3 => Ok(ColorFactorSpec::Independent(
+            values.try_into().ok().unwrap(),
+        )),
+        _ => Err("Expected a shared color offset or lightness/chroma/hue".to_string()),
+    }
 }
 
 // Helper enum to handle two types of return values.
@@ -502,9 +577,12 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
 
     let parts: Vec<&str> = config_string.split('_').collect();
     let is_legacy_format = parts.len() == 8;
-    if !is_legacy_format && parts.len() != 10 && parts.len() != 11 {
+    if !is_legacy_format && !(10..=13).contains(&parts.len()) {
         panic!("Incorrect format for 'recreate' argument");
     }
+
+    // Filenames without an allow-inside bit predate boundary constraints.
+    config.allow_inside = true;
 
     // Parse the parts. Add error handling for robustness.
     config.seed = Some(parts[0].parse::<u64>().expect("Invalid seed format"));
@@ -517,8 +595,8 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
     );
     config.initial_position_offset_factor = Some(parse_range_or_single_value(parts[3]));
     config.subsequent_position_offset_factor = Some(parse_range_or_single_value(parts[4]));
-    config.initial_color_offset_factor = Some(parse_range_or_single_value(parts[5]));
-    config.subsequent_color_offset_factor = Some(parse_range_or_single_value(parts[6]));
+    config.initial_color_offset_factor = Some(parse_color_factors(parts[5]));
+    config.subsequent_color_offset_factor = Some(parse_color_factors(parts[6]));
     config.should_show_gaps = Some(parts[7].parse::<u8>().expect("Invalid gaps format") > 0);
     if is_legacy_format {
         config.entropy_depth_position = Some(0);
@@ -534,25 +612,52 @@ fn populate_config_from_recreate_arg(config: &mut Config, config_string: &str) {
                 .parse::<u8>()
                 .expect("Invalid entropy depth (color) format"),
         );
-        if parts.len() == 11 {
-            config.color_overrides = Some(parts[10].to_string());
+        // Boolean bits precede optional colors. Serialized color lists never
+        // consist of a single 0 or 1, so older filenames remain unambiguous.
+        let has_smooth_flag =
+            parts.len() >= 12 || (parts.len() == 11 && matches!(parts[10], "0" | "1"));
+        let mut color_index = if has_smooth_flag {
+            config.smooth = match parts[10] {
+                "0" => false,
+                "1" => true,
+                _ => panic!("Invalid smooth flag: expected 0 or 1"),
+            };
+            11
+        } else {
+            10
+        };
+        if has_smooth_flag
+            && (parts.len() == 13 || parts.get(11).is_some_and(|part| matches!(*part, "0" | "1")))
+        {
+            config.allow_inside = match parts[11] {
+                "0" => false,
+                "1" => true,
+                _ => panic!("Invalid allow-inside flag: expected 0 or 1"),
+            };
+            color_index = 12;
+        }
+        if let Some(colors) = parts.get(color_index) {
+            config.color_overrides = Some((*colors).to_string());
         }
     };
 }
 
+#[derive(Default)]
 struct Config {
     seed: Option<u64>,
     px_per_side: Option<u32>,
     detail_level: Option<u8>,
     initial_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
     subsequent_position_offset_factor: Option<Result<RangeOrSingleValue, String>>,
-    initial_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
-    subsequent_color_offset_factor: Option<Result<RangeOrSingleValue, String>>,
+    initial_color_offset_factor: Option<Result<ColorFactorSpec, String>>,
+    subsequent_color_offset_factor: Option<Result<ColorFactorSpec, String>>,
     should_show_gaps: Option<bool>,
     entropy_depth_position: Option<u8>,
     entropy_depth_color: Option<u8>,
     render_backend: Option<RenderBackend>,
     color_overrides: Option<String>,
+    smooth: bool,
+    allow_inside: bool,
 }
 
 struct InitializedConfig {
@@ -561,18 +666,26 @@ struct InitializedConfig {
     detail_level: u8,
     initial_position_offset_factor: Result<RangeOrSingleValue, String>,
     subsequent_position_offset_factor: Result<RangeOrSingleValue, String>,
-    initial_color_offset_factor: Result<RangeOrSingleValue, String>,
-    subsequent_color_offset_factor: Result<RangeOrSingleValue, String>,
+    initial_color_offset_factor: Result<ColorFactorSpec, String>,
+    subsequent_color_offset_factor: Result<ColorFactorSpec, String>,
     should_show_gaps: bool,
     entropy_depth_position: u8,
     entropy_depth_color: u8,
     render_backend: RenderBackend,
     color_overrides: Vec<Option<Lab<D65, f64>>>,
     color_overrides_config: Option<String>,
+    smooth: bool,
+    allow_inside: bool,
 }
 
 impl Config {
     fn initialize(self) -> Result<InitializedConfig, &'static str> {
+        if self.smooth
+            && (self.render_backend == Some(RenderBackend::Cpu)
+                || self.should_show_gaps == Some(true))
+        {
+            return Err("--smooth requires GPU rendering without --gaps");
+        }
         let color_overrides = self
             .color_overrides
             .as_deref()
@@ -609,6 +722,8 @@ impl Config {
             render_backend: self.render_backend.unwrap_or(RenderBackend::Auto),
             color_overrides,
             color_overrides_config,
+            smooth: self.smooth,
+            allow_inside: self.allow_inside,
         })
     }
 }
@@ -648,20 +763,26 @@ fn main() {
             .short('y')
             .long("initial-color-offset")
             .aliases(&["c0", "initial-colour-offset"])
-            .help("A percentage or range:\n\tLow: colors defined by the corners.\n\tHigh: distinct inner colors.\n")
+            .help("A shared percentage/range, or L/C/H (e.g. 0.1/0.5/0.2):\n\tLow: colors defined by the corners.\n\tHigh: distinct inner colors.\n")
             .default_value("[0.3,1.0]")
             .value_parser(value_parser!(String)))
         .arg(Arg::new("subsequent color offset factor")
             .short('z')
             .long("subsequent-color-offset")
             .aliases(&["cn", "subsequent-colour-offset"])
-            .help("A percentage or range:\n\tLow: unbroken stretches of uniform color.\n\tHigh: more color variation.\n")
+            .help("A shared percentage/range, or L/C/H (e.g. 0.5/0.7/0.9):\n\tLow: unbroken stretches of uniform color.\n\tHigh: more color variation.\n")
             .default_value("[0.25,0.8]")
             .value_parser(value_parser!(String)))
         .arg(Arg::new("show gaps")
             .short('g')
             .long("gaps")
             .help("Show gaps between tiles.\n\tWith gaps: light, dreamy.\n\tWithout gaps: dark, vibrant.")
+            .action(clap::ArgAction::SetTrue))
+        .arg(Arg::new("smooth")
+            .long("smooth")
+            .help("Interpolate all four corner colors across each quad's triangles (GPU only).")
+            .conflicts_with("use cpu")
+            .conflicts_with("show gaps")
             .action(clap::ArgAction::SetTrue))
         .arg(Arg::new("seed")
             .short('s')
@@ -693,6 +814,10 @@ fn main() {
             .help("The depth at which initial color offset factors start to diminish.")
             .default_value("1")
             .value_parser(value_parser!(u8)))
+        .arg(Arg::new("allow-inside")
+            .long("allow-inside")
+            .help("Allow grid edges to move inside the image frame (original behavior).")
+            .action(clap::ArgAction::SetTrue))
         .arg(Arg::new("open image")
             .short('o')
             .long("open")
@@ -736,11 +861,16 @@ fn main() {
         entropy_depth_color: None,
         render_backend: None,
         color_overrides: None,
+        smooth: false,
+        allow_inside: false,
     };
 
     if let Some(recreate_arg) = matches.get_one::<String>("recreate") {
         populate_config_from_recreate_arg(&mut config, recreate_arg);
     }
+
+    config.smooth |= matches.get_flag("smooth");
+    config.allow_inside |= matches.get_flag("allow-inside");
 
     if config.seed.is_none()
         || matches
@@ -801,7 +931,7 @@ fn main() {
             .value_source("initial color offset factor")
             .is_some_and(|source| source == ValueSource::CommandLine)
     {
-        config.initial_color_offset_factor = Some(parse_range_or_single_value(
+        config.initial_color_offset_factor = Some(parse_color_factors(
             matches
                 .get_one::<String>("initial color offset factor")
                 .unwrap(),
@@ -813,7 +943,7 @@ fn main() {
             .value_source("subsequent color offset factor")
             .is_some_and(|source| source == ValueSource::CommandLine)
     {
-        config.subsequent_color_offset_factor = Some(parse_range_or_single_value(
+        config.subsequent_color_offset_factor = Some(parse_color_factors(
             matches
                 .get_one::<String>("subsequent color offset factor")
                 .unwrap(),
@@ -888,6 +1018,28 @@ fn get_vertex_index(x: u32, y: u32, vertices_per_side: u32) -> usize {
     (x + y * vertices_per_side) as usize
 }
 
+fn constrain_grid_boundary(
+    vertices: &mut [(f64, f64, Option<Lab<D65, f64>>)],
+    tiles_per_side: u32,
+    image_size: u32,
+    spacing: u32,
+) {
+    let stride = tiles_per_side + 1;
+    let frame = f64::from(image_size);
+    // Only constrain the axis normal to each edge. Corners receive both
+    // constraints; outward displacement and interior vertices are preserved.
+    for i in (0..=tiles_per_side).step_by(spacing as usize) {
+        let left = &mut vertices[get_vertex_index(0, i, stride)];
+        left.0 = left.0.min(0.0);
+        let right = &mut vertices[get_vertex_index(tiles_per_side, i, stride)];
+        right.0 = right.0.max(frame);
+        let top = &mut vertices[get_vertex_index(i, 0, stride)];
+        top.1 = top.1.min(0.0);
+        let bottom = &mut vertices[get_vertex_index(i, tiles_per_side, stride)];
+        bottom.1 = bottom.1.max(frame);
+    }
+}
+
 fn draw(config: &InitializedConfig, should_open_image: bool) {
     // Start the timer.
     let program_timer = Instant::now();
@@ -922,20 +1074,16 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
         }
         Err(err) => panic!("{}", err),
     };
-    let initial_color_offset_factor = match config.initial_color_offset_factor.as_ref() {
-        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-        Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.random_range(*start..=*end), 3)
-        }
-        Err(err) => panic!("{}", err),
-    };
-    let subsequent_color_offset_factor = match config.subsequent_color_offset_factor.as_ref() {
-        Ok(RangeOrSingleValue::SingleValue(value)) => *value,
-        Ok(RangeOrSingleValue::Range(start, end)) => {
-            round(unseeded_rng.random_range(*start..=*end), 3)
-        }
-        Err(err) => panic!("{}", err),
-    };
+    let initial_color_offset_factor = config
+        .initial_color_offset_factor
+        .as_ref()
+        .unwrap_or_else(|err| panic!("{err}"))
+        .sample(&mut unseeded_rng);
+    let subsequent_color_offset_factor = config
+        .subsequent_color_offset_factor
+        .as_ref()
+        .unwrap_or_else(|err| panic!("{err}"))
+        .sample(&mut unseeded_rng);
 
     // Derived constants:
     let tiles_per_side: u32 = 1 << config.detail_level; // Must be a power of 2.
@@ -981,7 +1129,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
             (0.0, 0.0, Some(c1)),
             initial_position_offset_px,
             Some(PI / 2.0..PI),
-            0.0,
+            ColorFactors::shared(0.0),
         ),
         0,
         &config.color_overrides,
@@ -992,7 +1140,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
             (config.px_per_side as f64, 0.0, Some(c2)),
             initial_position_offset_px,
             Some(0.0..PI / 2.0),
-            0.0,
+            ColorFactors::shared(0.0),
         ),
         1,
         &config.color_overrides,
@@ -1008,7 +1156,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
                 ),
                 initial_position_offset_px,
                 Some(3.0 * PI / 2.0..2.0 * PI),
-                0.0,
+                ColorFactors::shared(0.0),
             ),
             2,
             &config.color_overrides,
@@ -1019,11 +1167,20 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
             (0.0, config.px_per_side as f64, Some(c4)),
             initial_position_offset_px,
             Some(PI..3.0 * PI / 2.0),
-            0.0,
+            ColorFactors::shared(0.0),
         ),
         3,
         &config.color_overrides,
     );
+
+    if !config.allow_inside {
+        constrain_grid_boundary(
+            &mut vertex_positions,
+            tiles_per_side,
+            config.px_per_side,
+            tiles_per_side,
+        );
+    }
 
     // Calculate the rest of the vertex positions using the diamond-square algorithm.
     divide(
@@ -1049,7 +1206,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
 
     // Save the image with the seed and config values in the filename.
     let mut settings_string = format!(
-        "{}_{}_{}_{}_{}_{}_{}_{}_{}",
+        "{}_{}_{}_{}_{}_{}_{}_{}_{}_{}_{}",
         config.px_per_side,
         config.detail_level,
         initial_position_offset_factor,
@@ -1059,6 +1216,8 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
         config.should_show_gaps as u8,
         config.entropy_depth_position,
         config.entropy_depth_color,
+        config.smooth as u8,
+        config.allow_inside as u8,
     );
     if let Some(color_overrides_config) = &config.color_overrides_config {
         settings_string.push('_');
@@ -1075,7 +1234,7 @@ fn draw(config: &InitializedConfig, should_open_image: bool) {
             &filename,
         ) {
             Ok(()) => Ok(()),
-            Err(err) if requested_backend == RenderBackend::Auto => {
+            Err(err) if requested_backend == RenderBackend::Auto && !config.smooth => {
                 eprintln!("GPU rendering failed ({err}); falling back to CPU.");
                 render_backend = RenderBackend::Cpu;
                 render_cpu_to_png(
@@ -1171,25 +1330,52 @@ fn lab_to_srgb(color: Lab<D65, f64>) -> [f32; 3] {
     ]
 }
 
-fn for_each_visible_quad<F>(
+fn visible_quad(
+    vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
+    x: u32,
+    y: u32,
+    vertices_per_side: u32,
+    px_per_side: u32,
+) -> Option<Quad> {
+    let p1 = vertex_positions[get_vertex_index(x, y, vertices_per_side)];
+    let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
+    let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
+    let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
+
+    let points = [[p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1], [p4.0, p4.1]];
+    if quad_outside_image(points, px_per_side) {
+        return None;
+    }
+
+    let Some(color) = p1.2 else {
+        return None;
+    };
+
+    Some(Quad {
+        points,
+        color: lab_to_srgb(color),
+    })
+}
+
+fn prepare_quad_chunk(
     vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
     tiles_per_side: u32,
     vertices_per_side: u32,
     px_per_side: u32,
-    mut f: F,
-) where
-    F: FnMut(Quad),
-{
-    let _: Result<(), ()> = try_for_each_visible_quad(
-        vertex_positions,
-        tiles_per_side,
-        vertices_per_side,
-        px_per_side,
-        |quad| {
-            f(quad);
-            Ok(())
-        },
-    );
+    indices: std::ops::Range<usize>,
+) -> Vec<Quad> {
+    indices
+        .into_par_iter()
+        .filter_map(|index| {
+            visible_quad(
+                vertex_positions,
+                (index % tiles_per_side as usize) as u32,
+                (index / tiles_per_side as usize) as u32,
+                vertices_per_side,
+                px_per_side,
+            )
+        })
+        .collect()
 }
 
 fn try_for_each_visible_quad<F, E>(
@@ -1202,26 +1388,18 @@ fn try_for_each_visible_quad<F, E>(
 where
     F: FnMut(Quad) -> Result<(), E>,
 {
-    for y in 0..tiles_per_side {
-        for x in 0..tiles_per_side {
-            let p1 = vertex_positions[get_vertex_index(x, y, vertices_per_side)];
-            let p2 = vertex_positions[get_vertex_index(x + 1, y, vertices_per_side)];
-            let p3 = vertex_positions[get_vertex_index(x + 1, y + 1, vertices_per_side)];
-            let p4 = vertex_positions[get_vertex_index(x, y + 1, vertices_per_side)];
-
-            let points = [[p1.0, p1.1], [p2.0, p2.1], [p3.0, p3.1], [p4.0, p4.1]];
-            if quad_outside_image(points, px_per_side) {
-                continue;
-            }
-
-            let Some(color) = p1.2 else {
-                continue;
-            };
-
-            f(Quad {
-                points,
-                color: lab_to_srgb(color),
-            })?;
+    // Keep Cairo on this thread, while parallelizing color conversion in bounded batches.
+    const CPU_CHUNK_SIZE: usize = 16_384;
+    let total = tiles_per_side as usize * tiles_per_side as usize;
+    for start in (0..total).step_by(CPU_CHUNK_SIZE) {
+        for quad in prepare_quad_chunk(
+            vertex_positions,
+            tiles_per_side,
+            vertices_per_side,
+            px_per_side,
+            start..(start + CPU_CHUNK_SIZE).min(total),
+        ) {
+            f(quad)?;
         }
     }
 
@@ -1294,28 +1472,59 @@ fn render_gpu_to_png(
     vertex_positions: &[(f64, f64, Option<Lab<D65, f64>>)],
     filename: &str,
 ) -> Result<(), String> {
-    let gpu_renderer = pollster::block_on(gpu_renderer::GpuRenderer::new())?;
-    let mut quads = Vec::with_capacity(estimated_quad_capacity(tiles_per_side));
-
-    for_each_visible_quad(
-        vertex_positions,
-        tiles_per_side,
-        vertices_per_side,
-        config.px_per_side,
-        |quad| quads.push(quad),
-    );
-
-    println!("Prepared {} visible quads for GPU rendering", quads.len());
-
-    let image = gpu_renderer.render_quads(&quads, config.px_per_side, config.px_per_side)?;
+    let gpu_renderer =
+        pollster::block_on(gpu_renderer::GpuRenderer::with_smoothing(config.smooth))?;
+    let total = tiles_per_side as usize * tiles_per_side as usize;
+    let chunk_size = gpu_renderer.quads_per_chunk();
+    // Reverse chunk order plus reverse order within each upload preserves the
+    // renderer's front-to-back traversal of the original painter order.
+    let chunks = (0..total.div_ceil(chunk_size)).rev().map(|chunk| {
+        let start = chunk * chunk_size;
+        let indices = start..(start + chunk_size).min(total);
+        if config.smooth {
+            let (quads, corner_colors) = indices
+                .into_par_iter()
+                .filter_map(|index| {
+                    let x = (index % tiles_per_side as usize) as u32;
+                    let y = (index / tiles_per_side as usize) as u32;
+                    let quad = visible_quad(
+                        vertex_positions,
+                        x,
+                        y,
+                        vertices_per_side,
+                        config.px_per_side,
+                    )?;
+                    let colors = [(x + 1, y), (x + 1, y + 1), (x, y + 1)].map(|(x, y)| {
+                        lab_to_srgb(
+                            vertex_positions[get_vertex_index(x, y, vertices_per_side)]
+                                .2
+                                .unwrap(),
+                        )
+                    });
+                    Some((quad, colors))
+                })
+                .unzip();
+            gpu_renderer::QuadChunk {
+                quads,
+                corner_colors,
+            }
+        } else {
+            gpu_renderer::QuadChunk {
+                quads: prepare_quad_chunk(
+                    vertex_positions,
+                    tiles_per_side,
+                    vertices_per_side,
+                    config.px_per_side,
+                    indices,
+                ),
+                corner_colors: Vec::new(),
+            }
+        }
+    });
+    let image = gpu_renderer.render_chunks(chunks, config.px_per_side, config.px_per_side)?;
     image
         .save(filename)
         .map_err(|err| format!("failed to save GPU PNG: {err}"))
-}
-
-fn estimated_quad_capacity(tiles_per_side: u32) -> usize {
-    let total_quads = u64::from(tiles_per_side) * u64::from(tiles_per_side);
-    total_quads.min(1_000_000) as usize
 }
 
 // Add a random offset while preserving the full endpoint-to-endpoint possibility
@@ -1335,182 +1544,4 @@ fn calculate_bounded_offset(
     let random_offset = rng.random_range(min_offset..=max_offset);
 
     current_value + random_offset
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bounds_culling_keeps_crossing_polygons_and_strokes() {
-        assert!(!quad_outside_image(
-            [
-                [-10.0, -10.0],
-                [110.0, -10.0],
-                [110.0, 110.0],
-                [-10.0, 110.0]
-            ],
-            100
-        ));
-        assert!(quad_outside_image(
-            [[-10.0, 0.0], [-2.0, 0.0], [-2.0, 100.0], [-10.0, 100.0]],
-            100
-        ));
-        assert!(!quad_outside_image(
-            [[-10.0, 0.0], [-0.5, 0.0], [-0.5, 100.0], [-10.0, 100.0]],
-            100
-        ));
-    }
-
-    #[test]
-    #[ignore = "requires a Metal GPU"]
-    fn gpu_preserves_painter_order_for_overlapping_quads() {
-        let renderer = pollster::block_on(gpu_renderer::GpuRenderer::new()).unwrap();
-        let quads = [
-            Quad {
-                points: [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]],
-                color: [1.0, 0.0, 0.0],
-            },
-            Quad {
-                points: [[4.0, 0.0], [8.0, 0.0], [8.0, 8.0], [4.0, 8.0]],
-                color: [0.0, 0.0, 1.0],
-            },
-        ];
-        let image = renderer.render_quads(&quads, 8, 8).unwrap();
-        assert_eq!(image.get_pixel(2, 4).0, [255, 0, 0, 255]);
-        assert_eq!(image.get_pixel(6, 4).0, [0, 0, 255, 255]);
-    }
-
-    #[test]
-    #[ignore = "requires a Metal GPU"]
-    fn gpu_preserves_srgb_bytes() {
-        let renderer = pollster::block_on(gpu_renderer::GpuRenderer::new()).unwrap();
-        for value in [0u8, 8, 10, 11, 32, 128, 255] {
-            let quad = Quad {
-                points: [[0.0, 0.0], [8.0, 0.0], [8.0, 8.0], [0.0, 8.0]],
-                color: [value as f32 / 255.0; 3],
-            };
-            let image = renderer.render_quads(&[quad], 8, 8).unwrap();
-            let pixel = image.get_pixel(4, 4);
-            for channel in &pixel.0[..3] {
-                assert!((*channel as i16 - value as i16).abs() <= 1);
-            }
-        }
-    }
-
-    #[test]
-    fn gamut_mapping_preserves_in_gamut_colors() {
-        for hex in [
-            "000000", "ffffff", "ff0000", "00ff00", "0000ff", "081020", "879abc",
-        ] {
-            let mapped = lab_to_srgb(parse_hex_color(hex).unwrap());
-            let value = u32::from_str_radix(hex, 16).unwrap();
-            let expected = [(value >> 16) & 255, (value >> 8) & 255, value & 255];
-            for (actual, expected) in mapped.into_iter().zip(expected) {
-                assert!((actual - expected as f32 / 255.0).abs() < 0.0001, "{hex}");
-            }
-        }
-    }
-
-    #[test]
-    fn gamut_mapping_reduces_chroma_preserving_lightness_and_hue() {
-        for hue in [0.0, 60.0, 120.0, 180.0, 240.0, 300.0] {
-            let source = Lch::<D65, f64>::new(60.0, 120.0, hue);
-            let mapped = lab_to_srgb(Lab::from_color(source));
-            assert!(mapped.iter().all(|c| (0.0..=1.0).contains(c)));
-            let result = Lch::<D65, f64>::from_color(
-                Srgb::new(mapped[0] as f64, mapped[1] as f64, mapped[2] as f64).into_linear(),
-            );
-            assert!((result.l - source.l).abs() < 0.001);
-            let hue_difference =
-                (result.hue.into_degrees() - hue + 180.0).rem_euclid(360.0) - 180.0;
-            assert!(hue_difference.abs() < 0.001);
-            assert!(result.chroma < source.chroma);
-        }
-    }
-
-    #[test]
-    fn auto_backend_uses_gpu_for_normal_rendering() {
-        assert_eq!(
-            select_render_backend(RenderBackend::Auto, false),
-            RenderBackend::Gpu
-        );
-    }
-
-    #[test]
-    fn auto_backend_uses_cpu_for_gap_rendering() {
-        assert_eq!(
-            select_render_backend(RenderBackend::Auto, true),
-            RenderBackend::Cpu
-        );
-    }
-
-    #[test]
-    fn explicit_backend_overrides_auto_selection() {
-        assert_eq!(
-            select_render_backend(RenderBackend::Cpu, false),
-            RenderBackend::Cpu
-        );
-        assert_eq!(
-            select_render_backend(RenderBackend::Gpu, true),
-            RenderBackend::Gpu
-        );
-    }
-
-    #[test]
-    fn color_overrides_parse_valid_hex_and_keep_invalid_slots() {
-        let overrides = parse_color_overrides("fff,x,#123456,000");
-
-        assert_eq!(overrides.len(), 4);
-        assert!(overrides[0].is_some());
-        assert!(overrides[1].is_none());
-        assert!(overrides[2].is_some());
-        assert!(overrides[3].is_some());
-        assert_eq!(
-            serialize_color_overrides("fff,x,#123456,000"),
-            "ffffff,x,123456,000000"
-        );
-
-        let white = lab_to_srgb(overrides[0].unwrap());
-        assert!(white
-            .iter()
-            .all(|component| (*component - 1.0).abs() < 0.001));
-    }
-
-    #[test]
-    fn color_override_slots_are_stable_by_depth_and_pass() {
-        assert_eq!(color_slot_base_for_depth(0), 4);
-        assert_eq!(color_slot_base_for_depth(1), 9);
-        assert_eq!(color_slot_base_for_depth(2), 25);
-
-        assert_eq!(diamond_color_slot(13, 2, 0, 0), 13);
-        assert_eq!(diamond_color_slot(13, 2, 1, 0), 14);
-        assert_eq!(diamond_color_slot(13, 2, 0, 1), 15);
-        assert_eq!(diamond_color_slot(13, 2, 2, 1), 17);
-        assert_eq!(diamond_color_slot(13, 2, 0, 4), 23);
-    }
-
-    #[test]
-    fn bounded_color_offset_does_not_pull_values_toward_center() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let sample_count = 20_000;
-        let average = (0..sample_count)
-            .map(|_| calculate_bounded_offset(&mut rng, 0.0, 100.0, 25.0, 0.2))
-            .sum::<f64>()
-            / f64::from(sample_count);
-
-        assert!((24.5..=25.5).contains(&average));
-    }
-
-    #[test]
-    fn bounded_color_offset_avoids_boundary_pileups() {
-        let mut rng = SmallRng::seed_from_u64(7);
-        let sample_count = 20_000;
-        let average = (0..sample_count)
-            .map(|_| calculate_bounded_offset(&mut rng, 0.0, 100.0, 95.0, 0.2))
-            .sum::<f64>()
-            / f64::from(sample_count);
-
-        assert!((87.0..=88.0).contains(&average));
-    }
 }

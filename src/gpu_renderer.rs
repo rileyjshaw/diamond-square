@@ -9,17 +9,26 @@ use crate::Quad;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
-    position: [f32; 2],
+struct QuadInstance {
+    points: [[f32; 2]; 4],
     color: [f32; 3],
+}
+
+pub struct QuadChunk {
+    pub quads: Vec<Quad>,
+    /// Colors of corners 1–3 in forward painter order; corner 0 is in Quad.
+    pub corner_colors: Vec<[[f32; 3]; 3]>,
 }
 
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 const SHADER_SOURCE: &str = r#"
     struct VertexInput {
-        @location(0) position: vec2<f32>,
-        @location(1) color: vec3<f32>,
+        @location(0) p0: vec2<f32>,
+        @location(1) p1: vec2<f32>,
+        @location(2) p2: vec2<f32>,
+        @location(3) p3: vec2<f32>,
+        @location(4) color: vec3<f32>,
     };
 
     struct VertexOutput {
@@ -28,10 +37,25 @@ const SHADER_SOURCE: &str = r#"
     };
 
     @vertex
-    fn vs_main(in: VertexInput) -> VertexOutput {
+    fn vs_main(in: VertexInput, @builtin(vertex_index) index: u32) -> VertexOutput {
         var out: VertexOutput;
-        out.position = vec4<f32>(in.position, 0.0, 1.0);
+        let corners = array<vec2<f32>, 4>(in.p0, in.p1, in.p2, in.p3);
+        let indices = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
+        out.position = vec4<f32>(corners[indices[index]], 0.0, 1.0);
         out.color = in.color;
+        return out;
+    }
+
+    @vertex
+    fn vs_smooth(in: VertexInput, @builtin(vertex_index) index: u32,
+                 @location(5) c1: vec3<f32>, @location(6) c2: vec3<f32>,
+                 @location(7) c3: vec3<f32>) -> VertexOutput {
+        var out: VertexOutput;
+        let corners = array<vec2<f32>, 4>(in.p0, in.p1, in.p2, in.p3);
+        let colors = array<vec3<f32>, 4>(in.color, c1, c2, c3);
+        let indices = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u);
+        out.position = vec4<f32>(corners[indices[index]], 0.0, 1.0);
+        out.color = colors[indices[index]];
         return out;
     }
 
@@ -53,10 +77,11 @@ pub struct GpuRenderer {
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     texture_format: wgpu::TextureFormat,
+    smooth: bool,
 }
 
 impl GpuRenderer {
-    pub async fn new() -> Result<Self, String> {
+    pub async fn with_smoothing(smooth: bool) -> Result<Self, String> {
         let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_descriptor.backends = wgpu::Backends::METAL;
         let instance = wgpu::Instance::new(instance_descriptor);
@@ -91,29 +116,31 @@ impl GpuRenderer {
             bind_group_layouts: &[],
             immediate_size: 0,
         });
+        let flat_attributes = wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x2, 4 => Float32x3
+        ];
+        let smooth_attributes =
+            wgpu::vertex_attr_array![5 => Float32x3, 6 => Float32x3, 7 => Float32x3];
+        let mut buffers = vec![wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<QuadInstance>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &flat_attributes,
+        }];
+        if smooth {
+            buffers.push(wgpu::VertexBufferLayout {
+                array_stride: 36,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &smooth_attributes,
+            });
+        }
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("diamond-square render pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
-                entry_point: Some("vs_main"),
+                entry_point: Some(if smooth { "vs_smooth" } else { "vs_main" }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                    ],
-                }],
+                buffers: &buffers,
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -157,12 +184,14 @@ impl GpuRenderer {
             queue,
             pipeline,
             texture_format,
+            smooth,
         })
     }
 
-    pub fn render_quads(
+    /// Chunks must arrive in reverse painter order, with each chunk in forward order.
+    pub fn render_chunks(
         &self,
-        quads: &[Quad],
+        chunks: impl IntoIterator<Item = QuadChunk>,
         width: u32,
         height: u32,
     ) -> Result<ImageBuffer<Rgba<u8>, Vec<u8>>, String> {
@@ -202,28 +231,39 @@ impl GpuRenderer {
 
         self.clear_output(&mut encoder, &texture_view, &depth_view);
 
-        let quads_per_chunk = self.quads_per_chunk();
-        let chunk_count = quads.len().div_ceil(quads_per_chunk);
-        if chunk_count > 1 {
-            println!(
-                "Rendering {} quads in {} GPU chunks (up to {} quads each)",
-                quads.len(),
-                chunk_count,
-                quads_per_chunk
-            );
-        }
-
-        for chunk in quads.rchunks(quads_per_chunk) {
+        self.queue.submit(std::iter::once(encoder.finish()));
+        let mut quad_count = 0;
+        for chunk in chunks {
+            quad_count += chunk.quads.len();
+            if self.smooth && chunk.corner_colors.len() != chunk.quads.len() {
+                return Err("Smooth shading requires colors for all four corners".to_string());
+            }
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("diamond-square chunk encoder"),
+                });
             self.draw_chunk(
                 &mut encoder,
                 &texture_view,
                 &depth_view,
-                chunk,
+                &chunk,
                 width,
                 height,
             );
+            self.queue.submit(std::iter::once(encoder.finish()));
+            // Complete each upload before preparing the next. This bounds live
+            // geometry buffers instead of retaining every chunk until readback.
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|err| format!("failed to finish GPU chunk: {err}"))?;
         }
-
+        println!("Rendered {quad_count} visible quads in bounded GPU chunks");
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("diamond-square readback encoder"),
+            });
         let output_buffer = self.copy_texture_to_buffer(&mut encoder, &texture, texture_size);
         self.queue.submit(std::iter::once(encoder.finish()));
 
@@ -272,30 +312,41 @@ impl GpuRenderer {
         encoder: &mut wgpu::CommandEncoder,
         texture_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView,
-        quads: &[Quad],
+        chunk: &QuadChunk,
         width: u32,
         height: u32,
     ) {
+        let quads = &chunk.quads;
         if quads.is_empty() {
             return;
         }
 
-        let (vertices, indices) = prepare_quads(quads, width, height);
+        let instances = prepare_quads(quads, width, height);
         let vertex_buffer = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("diamond-square vertex buffer"),
-                contents: bytemuck::cast_slice(&vertices),
+                contents: bytemuck::cast_slice(&instances),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-        let index_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("diamond-square index buffer"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
+        let color_buffer = if self.smooth {
+            let colors = chunk
+                .corner_colors
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>();
+            Some(
+                self.device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("diamond-square corner colors"),
+                        contents: bytemuck::cast_slice(&colors),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+            )
+        } else {
+            None
+        };
         let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("diamond-square render pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -321,8 +372,10 @@ impl GpuRenderer {
         });
         render_pass.set_pipeline(&self.pipeline);
         render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        render_pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
+        if let Some(buffer) = &color_buffer {
+            render_pass.set_vertex_buffer(1, buffer.slice(..));
+        }
+        render_pass.draw(0..6, 0..instances.len() as u32);
     }
 
     fn copy_texture_to_buffer(
@@ -402,37 +455,23 @@ impl GpuRenderer {
             .ok_or("failed to create image from GPU output".to_string())
     }
 
-    fn quads_per_chunk(&self) -> usize {
-        let bytes_per_quad = 4 * std::mem::size_of::<Vertex>() + 6 * std::mem::size_of::<u32>();
+    pub fn quads_per_chunk(&self) -> usize {
+        let bytes_per_quad = std::mem::size_of::<QuadInstance>() + if self.smooth { 36 } else { 0 };
         (MAX_UPLOAD_BYTES / bytes_per_quad).max(1)
     }
 }
 
-fn prepare_quads(quads: &[Quad], width: u32, height: u32) -> (Vec<Vertex>, Vec<u32>) {
-    let mut vertices = Vec::with_capacity(quads.len() * 4);
-    let mut indices = Vec::with_capacity(quads.len() * 6);
-
-    for quad in quads.iter().rev() {
-        let base_index = vertices.len() as u32;
-
-        for point in quad.points {
-            vertices.push(Vertex {
-                position: normalize_point(point, width, height),
-                color: quad.color,
-            });
-        }
-
-        indices.extend_from_slice(&[
-            base_index,
-            base_index + 1,
-            base_index + 2,
-            base_index,
-            base_index + 2,
-            base_index + 3,
-        ]);
-    }
-
-    (vertices, indices)
+fn prepare_quads(quads: &[Quad], width: u32, height: u32) -> Vec<QuadInstance> {
+    quads
+        .iter()
+        .rev()
+        .map(|quad| QuadInstance {
+            points: quad
+                .points
+                .map(|point| normalize_point(point, width, height)),
+            color: quad.color,
+        })
+        .collect()
 }
 
 fn normalize_point(point: [f64; 2], width: u32, height: u32) -> [f32; 2] {

@@ -39,7 +39,12 @@ const SHADER_SOURCE: &str = r#"
     fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         // The render target is sRGB, so convert encoded sRGB input to linear
         // before the target converts it back to encoded bytes.
-        return vec4<f32>(pow(in.color, vec3<f32>(2.2)), 1.0);
+        let linear = select(
+            pow((in.color + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)),
+            in.color / 12.92,
+            in.color <= vec3<f32>(0.04045),
+        );
+        return vec4<f32>(linear, 1.0);
     }
 "#;
 
@@ -129,7 +134,15 @@ impl GpuRenderer {
                 polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
             },
-            depth_stencil: None,
+            // Draw last-painted polygons first. Once a pixel is covered, equal
+            // depth fails so hidden fragments can be rejected before shading.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState {
                 count: 1,
                 mask: !0,
@@ -170,13 +183,24 @@ impl GpuRenderer {
             view_formats: &[],
         });
         let texture_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("diamond-square coverage depth"),
+            size: texture_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("diamond-square command encoder"),
             });
 
-        self.clear_output(&mut encoder, &texture_view);
+        self.clear_output(&mut encoder, &texture_view, &depth_view);
 
         let quads_per_chunk = self.quads_per_chunk();
         let chunk_count = quads.len().div_ceil(quads_per_chunk);
@@ -189,8 +213,15 @@ impl GpuRenderer {
             );
         }
 
-        for chunk in quads.chunks(quads_per_chunk) {
-            self.draw_chunk(&mut encoder, &texture_view, chunk, width, height);
+        for chunk in quads.rchunks(quads_per_chunk) {
+            self.draw_chunk(
+                &mut encoder,
+                &texture_view,
+                &depth_view,
+                chunk,
+                width,
+                height,
+            );
         }
 
         let output_buffer = self.copy_texture_to_buffer(&mut encoder, &texture, texture_size);
@@ -205,7 +236,12 @@ impl GpuRenderer {
         Ok(image)
     }
 
-    fn clear_output(&self, encoder: &mut wgpu::CommandEncoder, texture_view: &wgpu::TextureView) {
+    fn clear_output(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
+    ) {
         let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("diamond-square clear pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -217,7 +253,14 @@ impl GpuRenderer {
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -228,6 +271,7 @@ impl GpuRenderer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         texture_view: &wgpu::TextureView,
+        depth_view: &wgpu::TextureView,
         quads: &[Quad],
         width: u32,
         height: u32,
@@ -263,7 +307,14 @@ impl GpuRenderer {
                     store: wgpu::StoreOp::Store,
                 },
             })],
-            depth_stencil_attachment: None,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
@@ -361,7 +412,7 @@ fn prepare_quads(quads: &[Quad], width: u32, height: u32) -> (Vec<Vertex>, Vec<u
     let mut vertices = Vec::with_capacity(quads.len() * 4);
     let mut indices = Vec::with_capacity(quads.len() * 6);
 
-    for quad in quads {
+    for quad in quads.iter().rev() {
         let base_index = vertices.len() as u32;
 
         for point in quad.points {
